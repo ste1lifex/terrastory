@@ -40,3 +40,11 @@ cmudict>=1.0
 HyperPyYAML>=1.2
 ruamel.yaml>=0.18
 peft>=0.7
+# 第四批：GLM 配置 YAML 里 !new:module.Class 运行期 import 的模块
+x-transformers>=2.0
+einx>=0.3
+assoc_scan>=0.0.3
+frozendict>=2.4
+loguru>=0.7
+torch-einops-utils>=0.2
+torchcodec>=0.5

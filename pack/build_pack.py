@@ -169,13 +169,28 @@ GLM_RUNTIME_DISTS = [
     "tiktoken", "inflect", "contractions", "emoji", "regex", "tqdm",
     "jieba", "zhconv", "pronouncing", "cmudict", "hyperpyyaml",
     "ruamel.yaml", "peft",
+    # 第四批：模型配置 YAML 里 !new:module.Class 点名的模块（pydoc.locate 按需 import）
+    "x-transformers", "einx", "assoc_scan", "frozendict", "loguru",
+    "torch-einops-utils", "torchcodec",
 ]
 # 逐模块真 import（包内解释器）；任何一个失败 → 构建失败。
 GLM_SMOKE_MODULES = [
     "torchaudio", "einops", "librosa", "onnxruntime", "sentencepiece",
     "tiktoken", "inflect", "contractions", "emoji", "regex", "tqdm",
     "jieba", "zhconv", "pronouncing", "cmudict", "hyperpyyaml", "peft",
+    # 第四批：YAML 配置点名的模块（import 名，和 dist 名不一定一样）
+    "x_transformers", "einx", "assoc_scan", "frozendict", "loguru",
+    "torch_einops_utils", "torchcodec",
     "tn",
+]
+# 没有 weights/YAML 可扫时的兜底：GLM 上游代码里「配置会 !new: 点名」的模块。
+# 注意不是所有模块都存在（不同版本 GLM 目录不同），所以：
+#   * 有 code_glm 才 import（否则 flow/llm 这些本来就不在包里）；
+#   * 导入前先看模块文件是否存在，不存在就跳过（避免把「上游没有这个文件」
+#     误判成「我们漏了依赖」）。
+GLM_SMOKE_YAML_FALLBACK = [
+    "flow.flow", "flow.dit", "llm", "llm.glmtts", "cosyvoice.cli.frontend",
+    "tn.chinese.normalizer",
 ]
 # WeTextProcessing 依赖 pynini（没有 Windows/cp312 wheel）；pack/glm_tn_shim
 # 是 API 兼容的轻量替代，构建时拷进包内 site-packages（见 copy_glm_tn_shim）。
@@ -1595,6 +1610,41 @@ def resolve_glm_code(arg: str | None) -> Path | None:
     return None
 
 
+def _glm_module_exists(glm_code: Path, mod: str) -> bool:
+    rel = Path(*mod.split("."))
+    return ((glm_code / rel).with_suffix(".py").is_file()
+            or (glm_code / rel / "__init__.py").is_file()
+            or (glm_code / rel).is_dir())
+
+
+def scan_glm_yaml_modules(glm_root: Path) -> tuple[list[str], list[str]]:
+    """扫 GLM 配置 YAML 里 `!new:module.Class` 点名的模块。
+
+    这些模块是**运行时按需 import** 的（pydoc.locate），
+    `import glmtts_inference` 根本不会碰到——v0.1.3 就是栽在这里。
+    返回 (yaml 文件列表, 模块名去重列表)。
+    """
+    files: list[str] = []
+    mods: list[str] = []
+    pat = re.compile(r"!new:([A-Za-z_][A-Za-z0-9_.]*)")
+    seen: set[str] = set()
+    for p in sorted(glm_root.rglob("*.y*ml")):
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        found = pat.findall(text)
+        if not found:
+            continue
+        files.append(str(p))
+        for tag in found:
+            mod = tag.rsplit(".", 1)[0] if "." in tag else tag
+            if mod and mod not in seen:
+                seen.add(mod)
+                mods.append(mod)
+    return files, mods
+
+
 def glm_smoke(tree: Path, edition: str, glm_code: Path | None) -> dict:
     """配音运行时冒烟：GLM 依赖模块逐个真 import；有 code_glm 时整包 import。
 
@@ -1636,6 +1686,66 @@ sys.exit(1 if failed else 0)
             + "\n  这些包要加进 GLM_RUNTIME_DISTS / 开发环境，否则用户点「开始生成」才炸。")
     log(f"  配音冒烟: ✅ {len(mods)} 个 GLM 依赖模块 import 成功（{shown}…）")
 
+    # 2) 模型配置 YAML 里 !new:module.Class 点名的模块。
+    #    这些是 pydoc.locate 运行期按需 import 的，`import glmtts_inference` 碰不到；
+    #    v0.1.3 的 `No module named 'x_transformers'` 就出在这一步。
+    targets: dict = {}
+    targets_skipped: list[str] = []
+    yaml_files: list[str] = []
+    if glm_code is not None:
+        glm_root = glm_code.parent                      # _extra/glm
+        yaml_mods: list[str] = []
+        if (glm_root / "weights").is_dir():
+            yaml_files, yaml_mods = scan_glm_yaml_modules(glm_root)
+        cands = list(yaml_mods)
+        for m in GLM_SMOKE_YAML_FALLBACK:
+            if m not in cands:
+                cands.append(m)
+        wanted: list[str] = []
+        for m in cands:
+            top = m.split(".")[0]
+            if top in ("flow", "llm", "hift", "cosyvoice") and not _glm_module_exists(glm_code, m):
+                targets_skipped.append(m)               # 上游这个版本没有这个文件
+                continue
+            wanted.append(m)
+        if wanted:
+            code_t = r"""
+import importlib, json, sys
+sys.path.insert(0, %r)
+mods = %r
+res = {}
+failed = []
+for name in mods:
+    try:
+        m = importlib.import_module(name)
+        res[name] = str(getattr(m, "__version__", "") or "ok")
+    except Exception as e:                     # noqa: BLE001
+        failed.append(name)
+        res[name] = f"{type(e).__name__}: {e}"
+print("GLM_TARGETS=" + json.dumps({"res": res, "failed": failed}, ensure_ascii=False))
+sys.exit(1 if failed else 0)
+""" % (str(glm_code), wanted)
+            rc_t, out_t = run_pack_python(tree, code_t, timeout=1200)
+            for line in out_t.splitlines():
+                if line.startswith("GLM_TARGETS="):
+                    try:
+                        payload = json.loads(line[len("GLM_TARGETS="):])
+                        targets = payload.get("res") or {}
+                    except ValueError:
+                        targets = {}
+            bad = [k for k, v in targets.items() if ":" in str(v) and "Error" in str(v)]
+            if rc_t != 0 or not targets or bad:
+                die("配音冒烟失败：配置 YAML 点名的模块 import 不了"
+                    + (f"（YAML: {', '.join(Path(x).name for x in yaml_files)}）" if yaml_files else "（硬编码兜底清单）")
+                    + "\n  " + "\n  ".join(f"{k}: {targets.get(k, '?')}" for k in (bad or wanted))
+                    + "\n  这类模块由 pydoc.locate 按需 import，必须加进 GLM_RUNTIME_DISTS。")
+            log(f"  配音冒烟: ✅ {len(targets)} 个配置点名模块 import 成功（"
+                + ", ".join(f"{k} {v}" for k, v in list(targets.items())[:8]) + "…）")
+            if yaml_files:
+                log(f"    来源 YAML: {', '.join(Path(x).name for x in yaml_files[:6])}")
+        if targets_skipped:
+            log("    上游没有这些模块，跳过: " + ", ".join(targets_skipped))
+
     full_import = "skipped(no code_glm)"
     if glm_code is not None:
         code2 = ("import sys, json\n"
@@ -1652,7 +1762,9 @@ sys.exit(1 if failed else 0)
     else:
         log("  配音冒烟: ⚠️ 没找到 _extra/glm/code_glm（可用 --glm-code / TS_GLM_CODE 指定），"
             "跳过整包 import；模块级冒烟已跑")
-    return {"ok": True, "modules": vers, "full_import": full_import,
+    return {"ok": True, "modules": vers, "targets": targets,
+            "targets_skipped": targets_skipped, "yaml_files": yaml_files,
+            "full_import": full_import,
             "code_glm": str(glm_code) if glm_code else ""}
 
 
@@ -2067,18 +2179,39 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "",
         "离线看《明日方舟》剧情、带演出重现和 AI 配音的 Windows 桌面程序。",
         "",
-        f"## v{VERSION} 修了什么",
+        f"## v{VERSION} 改了什么",
+        "",
+        "- **配音运行时依赖补齐（第四批）**：GLM 模型配置是 YAML + `!new:module.Class`，"
+        "运行时用 `pydoc.locate` 按需 import，`import glmtts_inference` 根本碰不到。"
+        "已把 x-transformers / einx / assoc_scan / frozendict / loguru / "
+        "torch-einops-utils / torchcodec 等补齐（此前三批：urllib3、torchaudio 等、"
+        "pipeline 依赖），现在能真正加载 flow/llm 配置。",
+        "- **配音冒烟升级**：构建期扫 `_extra/glm/weights/**/*.yaml` 里 `!new:` 点名的"
+        "模块并逐个真 import（没有 YAML 时用硬编码兜底清单），失败即中止打包——"
+        "不再只测 `import glmtts_inference` 就放行。",
+        "",
+        "## 也包含 v0.1.3 的修复",
+        "",
+        "- **配音断点续跑**：每生成 5 句就把 `index.json` 落盘，启动时认领上次"
+        "取消/崩溃留下的孤儿 wav；中途取消不再从头生成（配音页/后端都改了）。",
+        "- **生成页任务接续**：切到别的页面或刷新回来，会自动接上正在跑的任务"
+        "（`GET /api/jobs?scene=`），进度条和日志继续显示，不用重开一单。",
+        "- **图标上线**：新增 `web/terrastory-icon.svg/png/ico`，窗口、任务栏、"
+        "`TerraStory.exe` 都换成新图标；README / NOTICE 重写。",
+        "- **公共仓就绪**：加 `.gitattributes`；代码发 GitHub，二进制只发网盘。",
+        "",
+        "本版包含此前各版的全部修复（生成页崩溃、安装包完整性/依赖预检、"
+        "启动器瘦身、配音依赖补齐、包内 `tn` 兼容层等）：",
         "",
         "- **生成页崩溃修复**：v0.1.0 里打开「生成」页会 "
         "`ReferenceError: box is not defined`（作用域写错），整页读不出来；"
         "已改成 `$('#castRows')` 并过了真浏览器页面测试。**v0.1.0 的包请勿再使用。**",
-        "- **分片完整性标记**：最后一片的包根带 `PART2.ok`；只解压第 1 片时，"
-        "启动器与自检会明确提示「安装包不完整：只解压了第 1 片」，"
-        "不再表现为 `No module named uvicorn` 这种误导性报错。",
-        "- **启动前依赖预检**：uvicorn / fastapi / urllib3 等缺任何一个，"
-        "对话框直接列出缺的模块名，并提示「很可能是没解压第 2 片」。",
-        "- **版本号进文件名**：`terrastory-portable-full-v" + VERSION + ".part1of2.zip`，"
-        "好包/坏包不再同名同版本。",
+        "- **安装包完整性**：启动器启动前会检查包体与依赖；缺东西时界面会"
+        "直接说清缺什么（不再到下载/配音那一步才报 `No module named …`）。",
+        "- **缺依赖提示**：uvicorn / fastapi / urllib3 等缺任何一个，界面"
+        "会列出缺的模块名并给出排查步骤（含「重新解压/补齐文件」）。",
+        "- **版本号进文件名**：`terrastory-portable-full-v" + VERSION + ".zip`"
+        "（分片时带 `.part{i}of{n}`），好包/坏包不再同名同版本。",
         "- **启动器瘦身**：只做「起后端 → 起界面 → 退出清理」，"
         "不再弹首启/下载对话框；素材、模型下载与首启向导全在应用界面的"
         "「准备」页（`web/setup.html` + `/api/setup/*`，导航栏「准备」/ Ctrl+Alt+P 可随时打开）。",
