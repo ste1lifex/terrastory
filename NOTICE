@@ -1,0 +1,39 @@
+# 泰拉故事的授权与来源
+
+本项目自有代码、文档和图标采用 CC BY-NC-SA 4.0。共享时请署名，限非商业用途，公开分享改编内容时请沿用相同许可。第三方文件依其各自的许可使用。[许可全文](LICENSE)
+
+## PRTS 剧情播放器
+
+`Widget:ScenarioSimulator` 由 Krliov 编写。小部件、相关资源及 StoryPlayer 构建产物来自 PRTS Wiki，沿用 CC BY-NC-SA 4.0。[PRTS Wiki](https://prts.wiki/)
+
+| 位置 | 内容 |
+| --- | --- |
+| `pipeline/oss/Widget_ScenarioSimulator.raw` | 小部件源码 |
+| `pipeline/oss/arknights-scenario.css`、`pipeline/oss/krliov.toolbox.js`、`pipeline/oss/ui/` | 样式、工具脚本和控件图片 |
+| `web/sim/host.html`、`web/sim/engine-*.js` | 从小部件提取的页面骨架、样式和脚本 |
+| `desktop/vendor/prts/` | StoryPlayer 构建产物 |
+
+为了在本地运行，本项目拆分了引擎脚本，并调整了页面组装和资源接入。相关修改见 [`pipeline/make_sim_host.py`](pipeline/make_sim_host.py) 和 [`desktop/tools/build_sim_host.py`](desktop/tools/build_sim_host.py)。
+
+## 随附的库和字体
+
+| 组件 | 许可 | 位置 |
+| --- | --- | --- |
+| jQuery 3.7.1（OpenJS Foundation） | MIT | `pipeline/oss/jquery.min.js` |
+| PreloadJS / CreateJS（gskinner.com, inc.） | MIT | `pipeline/oss/preloadjs.min.js` |
+| PIXI.js、Sentry JavaScript SDK | MIT | `desktop/vendor/prts/` 中的对应文件 |
+| Vue 3、Rolldown 运行时及随附的 polyfills | MIT | `desktop/vendor/prts/` 中的构建产物 |
+
+`pipeline/oss/fonts/NotoSans.ttf` 和 `web/fonts/NotoSansHans-Medium.woff2` 分别是 Noto Sans S Chinese Regular 和 Medium，版权为 Copyright © 2014 Adobe Systems Incorporated。项目用 FontTools 对两份字体做了子集化，保留了字体原有的名称和许可信息。[Apache License 2.0](LICENSES/Apache-2.0.txt)
+
+## 剧情、素材和配音模型
+
+剧情目录、文本和多语言演出数据来自社区整理的 terra-library 与 PRTS 的剧情索引。素材下载脚本使用 PRTS 资源服务及代码中列出的上游数据源。剧情、美术、音频、索引和生成的配音在本地准备，源码和便携包只分发应用与运行所需的文件。[terra-library](https://terra-library.pages.dev/) · [素材下载脚本](pipeline/fetch_assets.py)
+
+《明日方舟》的剧情、角色、立绘、背景、CG、音乐和语音等游戏内容的权利归上海鹰角网络科技有限公司及相关权利人。README 中的界面截图仅用于展示软件功能，其中的游戏画面仍归原权利人所有。[截图目录](docs/preview/)
+
+本地配音使用独立下载的 GLM-TTS 代码和模型，许可见其上游发布页。[GLM-TTS](https://github.com/zai-org/GLM-TTS) · [模型发布页](https://huggingface.co/zai-org/GLM-TTS)
+
+开发时参考过 arkstage（AGPL-3.0）的接口和数据组织方式。本项目的阅读与搜索功能独立实现。
+
+泰拉故事是独立同人项目，和鹰角网络及 PRTS Wiki 无隶属或背书关系。

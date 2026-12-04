@@ -1,0 +1,42 @@
+# 泰拉故事 · 运行依赖
+# Python 3.12。TTS 相关（torch/transformers/faster-whisper）只在「生成配音」时用得到，
+# 只读/演出/搜索不需要它们。
+
+# --- 核心（阅读 / 演出 / 搜索 / 索引构建）---
+fastapi>=0.115
+uvicorn>=0.30
+numpy>=1.26
+soundfile>=0.12
+pypinyin>=0.51
+pillow>=10.0            # 立绘缩略图 pipeline/build_thumbs.py
+requests>=2.31
+
+# --- 配音（可选；没有显卡也能装，只是生成很慢）---
+# CUDA 版本请按自己的驱动装，例如：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+torch>=2.4
+transformers>=4.40
+scipy>=1.11             # 音频重采样/滤波
+faster-whisper>=1.0     # 参考音色的文本识别（pipeline/fetch_*）
+
+# --- GLM-TTS 配音推理（_extra/glm/code_glm 直接 import；便携包 full 会带上）---
+# 这些包不在我们自己的 import 图里，但上游 code_glm 会用到；缺了会在
+# 「开始生成」时报 No module named torchaudio。/版本按打包机实测固定。
+torchaudio>=2.3          # 必须与本机 torch/CUDA 匹配
+einops>=0.8
+librosa>=1.0
+onnxruntime>=1.19
+sentencepiece>=0.2
+tiktoken>=0.6
+inflect>=7.3
+contractions>=0.1.7
+emoji>=2.14
+regex>=2024.0
+tqdm>=4.66
+jieba>=0.42
+zhconv>=1.4
+pronouncing>=0.2
+cmudict>=1.0
+HyperPyYAML>=1.2
+ruamel.yaml>=0.18
+peft>=0.7

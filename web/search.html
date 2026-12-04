@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<link rel="icon" type="image/svg+xml" href="terrastory-icon.svg" />
+<title>全站搜索 · 泰拉故事</title>
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="pages.css" />
+</head>
+<body class="page page-search">
+  <div id="ambient" aria-hidden="true"></div>
+
+  <header id="nav" class="nav is-stuck">
+    <a class="brand" href="index.html">
+      <span class="brand-mark">泰拉故事</span>
+      <span class="brand-sub">TERRA&nbsp;STORY</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="index.html">目录</a>
+      <a href="index.html#/read">文本</a>
+      <a href="index.html#/play">演出</a>
+      <a href="gen.html" data-page="gen">生成</a>
+      <a href="search.html" class="is-active" data-page="search">搜索</a>
+    </nav>
+    <div class="nav-side">
+      <span id="navStat" class="nav-stat"></span>
+      <span class="nav-dot" aria-hidden="true"></span>
+    </div>
+  </header>
+
+  <main class="search-shell">
+    <div class="search-top">
+      <div class="search-title">
+        <h1>全站搜索</h1>
+        <span class="sub">Archive Search · 章节 / 台词 / 干员 / 拼音</span>
+      </div>
+      <div class="search-box">
+        <span class="sl">检索</span>
+        <input id="q" type="search" placeholder="输入关键词 / 拼音首字母（keb → 刻俄柏），立即搜索" autocomplete="off" />
+        <span class="sc" id="qstat"></span>
+      </div>
+    </div>
+    <div class="search-body">
+      <aside class="search-filters">
+        <div class="filter-group">
+          <div class="filter-title">分类</div>
+          <div id="catFilters"></div>
+        </div>
+        <div class="filter-group">
+          <div class="filter-title">语言</div>
+          <select id="langFilter" class="select filter-select">
+            <option value="">全部语言</option>
+            <option value="zh">简体中文</option>
+            <option value="tw">繁體中文</option>
+            <option value="en">English</option>
+            <option value="ja">日本語</option>
+            <option value="ko">한국어</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label class="check"><input type="checkbox" id="dubbedOnly" /> 只看已有配音</label>
+        </div>
+        <div class="filter-note" id="filterNote">索引载入中…</div>
+      </aside>
+      <section class="search-results" id="results"></section>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="search.js"></script>
+</body>
+</html>

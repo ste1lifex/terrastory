@@ -1,0 +1,20 @@
+{
+  "name": "terrastory-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "泰拉故事 · 离线剧情播放器桌面版",
+  "main": "main.js",
+  "scripts": {
+    "start": "node launch.js",
+    "shoot": "node launch.js --shoot",
+    "autotest": "node launch.js --autotest --seconds=900",
+    "dev": "node dev-server.js",
+    "simtest": "node launch.js --simtest --drive=10 --dwell=1500",
+    "simtest:offline": "node launch.js --simtest --offline --drive=10 --dwell=1500",
+    "sim-host": "node tools/build_sim_host.py 2>NUL || python tools/build_sim_host.py",
+    "start:raw": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.2.0"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "terrastory-dev-tests",
+  "version": "0.0.0",
+  "private": true,
+  "description": "仅测试用：钉死 eslint 版本，给 tests/test_static.py 的 no-undef 闸门用。产品前端没有构建步骤、不读 node_modules。",
+  "scripts": {
+    "lint:web": "eslint --no-eslintrc --env browser,es2022 --rule \"no-undef: error\" web/*.js",
+    "test": "python tests/run_all.py"
+  },
+  "devDependencies": {
+    "eslint": "8.57.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

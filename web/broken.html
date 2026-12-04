@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>泰拉故事 · 启动失败</title>
+<link rel="icon" type="image/svg+xml" href="terrastory-icon.svg" />
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="pages.css" />
+</head>
+<body class="setup-page broken-page">
+  <div id="ambient" aria-hidden="true"></div>
+
+  <main class="broken-shell">
+    <div class="setup-eyebrow">TERRA&nbsp;STORY&nbsp;·&nbsp;STARTUP</div>
+    <h1 class="broken-title">没能启动本地后端</h1>
+    <p class="broken-lead">
+      应用窗口起来了，但本地服务（uvicorn）没有就绪。界面不会弹系统对话框 ——
+      信息都在这里，按下面几条排查后点「重新尝试」即可。
+    </p>
+
+    <ol class="broken-list">
+      <li><b>分片压缩包要全部解压到同一个目录。</b>
+        如果你下载的是 part1 / part2，两个都要解压到同一个文件夹
+        （提示「合并 / 覆盖」时选「是」）。只解 part1 会缺依赖。</li>
+      <li><b>看 README.txt 的「两个分片都要解压到同一个目录」。</b>
+        更新版本时，先删掉旧目录再解压，别把新旧文件混在一起。</li>
+      <li><b>杀毒软件把 python.exe 拦了。</b>
+        把安装目录加入信任区，或暂时关闭实时防护后重新尝试。</li>
+    </ol>
+
+    <pre class="broken-detail" id="brokenDetail" hidden></pre>
+
+    <div class="broken-actions">
+      <button type="button" class="setup-btn is-primary" id="brokenRetry">重新尝试</button>
+      <a class="setup-btn" href="setup.html" id="brokenSetup">打开准备页</a>
+    </div>
+    <p class="broken-hint" id="brokenHint"></p>
+  </main>
+
+<script>
+(function () {
+  'use strict';
+  var q = new URLSearchParams(location.search);
+  var detail = q.get('error') || '';
+  var python = q.get('python') || '';
+  var el = document.getElementById('brokenDetail');
+  var lines = [];
+  if (detail) lines.push('错误：' + detail);
+  if (python) lines.push('解释器：' + python);
+  if (lines.length) { el.textContent = lines.join('\n'); el.hidden = false; }
+
+  var btn = document.getElementById('brokenRetry');
+  var hint = document.getElementById('brokenHint');
+  btn.addEventListener('click', async function () {
+    var api = window.terrastory;
+    if (!api || !api.backend || !api.backend.restart) {
+      // 浏览器 / 外部 uvicorn 模式：刷新一次即可（后端由启动命令负责）
+      location.reload();
+      return;
+    }
+    btn.disabled = true;
+    hint.textContent = '正在重启本地服务…';
+    try {
+      var st = await api.backend.restart();
+      if (st && st.state === 'ready' && st.base) {
+        hint.textContent = '后端已就绪，正在进入…';
+        var ready = false;
+        try {
+          var r = await fetch(String(st.base).replace(/\/+$/, '') + '/api/setup/status');
+          var d = await r.json();
+          ready = !!d.ready;
+        } catch (e) { ready = false; }
+        location.replace(ready ? 'index.html' : 'setup.html');
+        return;
+      }
+      hint.textContent = '还是没起来：' + ((st && st.error) || '原因见 README.txt');
+      btn.disabled = false;
+    } catch (e) {
+      hint.textContent = '重启失败：' + (e && e.message ? e.message : e);
+      btn.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<link rel="icon" type="image/svg+xml" href="terrastory-icon.svg" />
+<title>配音生成 · 泰拉故事</title>
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="pages.css" />
+</head>
+<body class="page page-gen">
+  <div id="ambient" aria-hidden="true"></div>
+
+  <header id="nav" class="nav is-stuck">
+    <a class="brand" href="index.html">
+      <span class="brand-mark">泰拉故事</span>
+      <span class="brand-sub">TERRA&nbsp;STORY</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="index.html">目录</a>
+      <a href="index.html#/read">文本</a>
+      <a href="index.html#/play">演出</a>
+      <a href="gen.html" class="is-active" data-page="gen">生成</a>
+      <a href="search.html" data-page="search">搜索</a>
+    </nav>
+    <div class="nav-side">
+      <span id="navStat" class="nav-stat"></span>
+      <span class="nav-dot" aria-hidden="true"></span>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <aside class="page-side">
+      <div class="side-head">
+        <div class="side-eyebrow">Dubbing · 配音生成</div>
+        <h1 class="side-title">章节</h1>
+        <div class="side-search">
+          <input id="chapQ" type="search" placeholder="搜索章节 / 活动 / 编号" autocomplete="off" />
+          <span class="kbd">/</span>
+        </div>
+        <div class="side-stat" id="chapStat">正在读取目录…</div>
+      </div>
+      <div class="side-scroll" id="chapList"></div>
+    </aside>
+
+    <section class="page-main" id="mainPane">
+      <div class="page-empty" id="empty">
+        <div class="big">CAST</div>
+        <div>从左侧选择一章，配置每个角色的音色，然后开始生成。</div>
+      </div>
+      <div id="panel" hidden></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="gen.js"></script>
+</body>
+</html>

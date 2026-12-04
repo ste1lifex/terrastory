@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+
+# 测试产物（截图 / console 原文 / 后端日志）不进仓库
+_artifacts/

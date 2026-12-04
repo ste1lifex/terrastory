@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<link rel="icon" type="image/svg+xml" href="terrastory-icon.svg" />
+<title>泰拉故事 · 准备</title>
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="pages.css" />
+</head>
+<body class="setup-page">
+  <div id="ambient" aria-hidden="true"></div>
+
+  <main class="setup-shell">
+    <header class="setup-head">
+      <div class="setup-eyebrow">TERRA&nbsp;STORY&nbsp;·&nbsp;SETUP</div>
+      <h1 class="setup-title">泰拉故事 · 准备</h1>
+      <p class="setup-sub" id="setupSub">正在检查本地文件…</p>
+      <div class="setup-disk" id="setupDisk"></div>
+    </header>
+
+    <section class="setup-list" id="setupList" aria-live="polite"></section>
+
+    <section class="setup-log" id="setupLog">
+      <button type="button" class="setup-log-toggle" id="logToggle" aria-expanded="false">
+        <span class="setup-log-caret">▸</span>
+        <span>日志</span>
+        <span class="setup-log-meta" id="logMeta">等待开始</span>
+      </button>
+      <pre class="setup-log-body" id="logBody" hidden></pre>
+    </section>
+
+    <footer class="setup-foot">
+      <div class="setup-err" id="setupErr" hidden></div>
+      <div class="setup-actions">
+        <button type="button" class="setup-btn is-primary" id="btnAll">全部开始</button>
+        <button type="button" class="setup-btn" id="btnCheck" hidden>检查更新 / 修复素材</button>
+        <button type="button" class="setup-btn" id="btnCancel" hidden>取消</button>
+        <button type="button" class="setup-btn" id="btnEnter" hidden>进入</button>
+        <button type="button" class="setup-btn setup-btn-link" id="btnReadonly" hidden>先进入（配音暂不可用）</button>
+      </div>
+      <div class="setup-note" id="setupNote">素材、索引、配音模型都就绪后点「进入」；之后在应用里也能从导航的「准备」回到这里检查更新。</div>
+    </footer>
+  </main>
+
+  <script src="setup.js"></script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<link rel="icon" type="image/svg+xml" href="terrastory-icon.svg" />
+<title>泰拉故事 · TERRA STORY</title>
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="pages.css" />
+</head>
+<body class="view-boot">
+  <div id="ambient" aria-hidden="true"></div>
+
+  <header id="nav" class="nav" aria-hidden="true">
+    <a class="brand" href="#/" data-nav="catalog">
+      <span class="brand-mark">泰拉故事</span>
+      <span class="brand-sub">TERRA&nbsp;STORY</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="#/" data-nav="catalog">目录</a>
+      <a href="#/read" data-nav="read">文本</a>
+      <a href="#/play" data-nav="play">演出</a>
+      <a href="#/gen" data-nav="gen">生成</a>
+      <a href="#/search" data-nav="search">搜索</a>
+    </nav>
+    <div class="nav-side">
+      <span id="navStat" class="nav-stat"></span>
+      <span class="nav-dot" aria-hidden="true"></span>
+    </div>
+  </header>
+
+  <main id="view" class="view"></main>
+
+  <div id="boot" class="boot">
+    <div class="boot-mark">泰拉故事</div>
+    <div class="boot-rule"><i></i></div>
+    <div class="boot-sub" id="bootSub">正在读取本地档案…</div>
+  </div>
+
+  <div id="sheet" class="sheet" hidden>
+    <div class="sheet-scrim" data-close="1"></div>
+    <div class="sheet-panel" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="scrollrail.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

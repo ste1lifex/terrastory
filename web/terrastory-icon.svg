@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>TerraStory</title>
+  <path d="M22 22h392l76 76v392H98l-76-76Z" fill="#191a1a"/>
+  <path d="M26 26h386l74 74v386H100l-74-74Z" fill="none" stroke="#77776f" stroke-width="8"/>
+  <path d="M58 59h70v13H58z" fill="#c9c9bf"/>
+  <path d="M384 440h70v13h-70z" fill="#edb65a"/>
+
+  <path d="M102 128h69l73 43v212l-78-44h-64Z" fill="#f0eee5"/>
+  <path d="M122 181h58l39 23v19l-44-26h-53zm0 39h43l35 20v18l-39-22h-39z" fill="#393a38"/>
+  <path d="M260 171l73-43h77v211h-70l-80 44Zm21 12v165l54-30h54V149h-50Z" fill="#c6c7bf" fill-rule="evenodd"/>
+  <path d="M296 227h17v50h-17zm25-33h19v99h-19zm26 20h18v48h-18z" fill="#efb853"/>
+</svg>
