@@ -162,7 +162,18 @@ curl -s -X POST "http://127.0.0.1:7861/api/dub/<sceneId>?limit=5"
 
 ## Git
 
-- `.gitignore` 已排除 `data/`、`_cache/`、`_probe/`、`logs/`、`_pack/`、`docs/_shots/`
+- `.gitignore` 已排除 `data/`、`_cache/`、`_probe/`、`logs/`、`_pack/`、`docs/_shots/`、`_github/`
+- **公共仓（GitHub）是主仓的干净快照，用脚本同步，别手工拷**：
+
+  ```bash
+  python pipeline/sync_public.py --dry-run          # 先看会改什么
+  python pipeline/sync_public.py --push --message "同步到 v0.1.5"
+  ```
+
+  它在 `_github/`（独立 git 仓库，单次提交、无历史）里工作：逐文件 `git show HEAD:<path>`
+  取原始字节写入，**回读校验哈希**——别再用 `git archive`，主仓没有 `.gitattributes`，
+  导出时 `.raw`/`.svg` 这类会被行尾转换悄悄破坏（踩过一次）。
+- 推代码：`cd _github && git push`（凭据走 Windows 凭据管理器）
 - **素材与产物一律不进仓库**：`data/` 是生成物，`_pack/` 是打包输出
 - 提交前可自查：`git ls-files` 里不该出现 `data/`、`_probe/`、`logs/`、`_pack/`
 - 依赖：`requirements.txt`；桌面端：`desktop/package.json`
