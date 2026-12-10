@@ -382,6 +382,23 @@
   /* 无限 [CameraShake(duration=-1)] 是引擎每 33ms 随机 ±0.4px 晃 #sys_camera 的环境抖动，
      在游戏里能糊弄过去，在这个播放器里就是「画面一直在抖」。默认过滤掉，
      URL 加 ?shake=1 可以恢复原始演出。 */
+  /* [multiline] 是「同一对话框里继续追加文字」：引擎把后一段 append 进 system.txt.now，
+     但配音是按单句生成的 —— 结果第二段有文字没声音，自动播放还会按第一段的音频时长提前翻页。
+     这里把 multiline 改写成普通 name，让它成为独立一句（各自有自己的音频与停留时间）。
+     视觉上会分成两个对话框，但配音、字幕、时长都正确。 */
+  function normalizeMultiline(txt) {
+    var n = 0;
+    var out = txt.split('\n').map(function (line) {
+      var m = line.match(/^\s*\[multiline\(([^)]*)\)\]([\s\S]*)$/i);
+      if (!m) return line;
+      var nm = m[1].match(/name\s*=\s*"([^"]*)"/i);
+      if (!nm) return line;
+      n++;
+      return '[name="' + nm[1] + '"]' + m[2];
+    });
+    return { txt: out.join('\n'), converted: n };
+  }
+
   function stripEndlessShake(txt) {
     var q = new URLSearchParams(location.search);
     if (q.get('shake') === '1') return { txt: txt, dropped: 0 };
@@ -565,6 +582,8 @@
     }
 
 
+    var ml = normalizeMultiline(txt);
+    if (ml.converted) { console.log('[host] multiline → 独立句：' + ml.converted + ' 处'); txt = ml.txt; }
     var shake = stripEndlessShake(txt);
     if (shake.dropped) console.log('[host] 已过滤无限 [CameraShake]', shake.dropped, '处（?shake=1 可恢复）');
     setPre('txt', shake.txt);

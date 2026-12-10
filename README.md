@@ -25,7 +25,7 @@
 
 ### Windows x64 便携版
 
-**[下载最新便携包（夸克网盘）](https://pan.quark.cn/s/ff081ef0d2c2)** — `terrastory-portable-full-v0.1.4.zip`，约 2.7 GB。
+**[下载最新便携包（夸克网盘）](https://pan.quark.cn/s/ff081ef0d2c2)** — `terrastory-portable-full-v0.1.5.zip`，约 2.7 GB。
 网盘里只放这一个包；GitHub 这边只有代码，不含素材与便携包。
 
 1. 把压缩包解压到可写目录，例如 `D:\TerraStory`。整包是单个 zip，不需要合并分卷。

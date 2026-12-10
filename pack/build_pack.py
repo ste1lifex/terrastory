@@ -2223,6 +2223,26 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "",
         f"## v{VERSION} 改了什么",
         "",
+        "- **准备页「卡 70%」/ 首启失败修复**：素材体积估算把开发机 "
+        "`data/voices/.cache` 里的 whisper 模型（2.9 GB）也算成用户素材，"
+        "真实 8 GB 下完只显示 70%；同时 `sim-data.json` 写盘前没建目录，"
+        "首启最后一步 `FileNotFoundError`。现在估算按实测（8.2 GB，排除 .cache）、"
+        "写文件先建目录。",
+        "- **演出 `text 404` 修复**：发布链路漏了 `data/story` 剧本原文。新增 "
+        "`pipeline/fetch_story_text.py` + bootstrap 的 `story` 步骤，首启补约 62 MB"
+        "（只下本地章节引用的），缺脚本时演出页会提示去准备页修复。",
+        "- **配音页音色修复**：官方角色表文件名对不上（首启下载 `character_table_cn.json`、"
+        "代码只认旧名），导致「诗怀雅」显示成剧本临时称呼「富家女」、煌掉进 NPC 池。"
+        "现在两个文件名都认，并加运行期官方名兜底。",
+        "- **旁白 / NPC 参考音色**：`_npc` / `end_admin_f` / `end_admin_m` 首启从"
+        "公共仓 seed 下载（约 550 KB），不再缺参考音频、也不用干员声音顶替。",
+        "- **播放器：`[multiline]` 拆独立句**：同一对话框追加的后半句「有字没声」、"
+        "自动播放按第一段时长提前翻页的问题修掉，每句各自有音频与停留时间。",
+        "- **便携包改为单个 zip**：网盘分发不再分片，解压即用（GitHub Release 才需要"
+        "`--split-cap-gb`）。",
+        "",
+        "## v0.1.4 改了什么",
+        "",
         "- **配音运行时依赖补齐（第四批）**：GLM 模型配置是 YAML + `!new:module.Class`，"
         "运行时用 `pydoc.locate` 按需 import，`import glmtts_inference` 根本碰不到。"
         "已把 x-transformers / einx / assoc_scan / frozendict / loguru / "
