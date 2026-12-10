@@ -1348,7 +1348,7 @@ def cmd_probe(argv: list[str]) -> int:
 USAGE = f"""泰拉故事 便携版（app v{app_version() or '?'}）· 启动器 v{VERSION}
 
   TerraStory.exe              启动（双击即可）
-  TerraStory.exe --prepare    排障用：控制台跑 pipeline.bootstrap（下载素材，约 11 GB）
+  TerraStory.exe --prepare    排障用：控制台跑 pipeline.bootstrap（下载素材，约 8 GB）
                                可跟参数，如 --check / --only assets
   TerraStory.exe --check      只自检，输出可读报告后退出
   TerraStory.exe --stop       停止本目录启动的进程

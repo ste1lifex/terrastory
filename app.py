@@ -322,7 +322,7 @@ def cancel_job(job_id: str):
 def api_setup_status(light: bool = False):
     """{ready, items[], disk{free,total}, required[], running}.
 
-    items: assets（剧情与美术素材，约 11 GB）/ indexes（搜索与拼音索引）/
+    items: assets（剧情与美术素材，约 8 GB）/ indexes（搜索与拼音索引）/
     model（GLM-TTS 配音模型，约 8.3 GB；没有它「生成」页无法配音）。
     ready 要求三块都就绪；coreRequired 是阅读 / 演出的最低要求（assets + indexes）。
     ``light=1`` 只判 ready 不量体积，Electron 启动时用它快速决定加载哪一页。

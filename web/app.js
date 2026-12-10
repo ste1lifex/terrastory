@@ -328,7 +328,7 @@
         wrap.className = 'boot-empty';
         wrap.innerHTML =
           '<div class="boot-empty-t">素材还没有准备好</div>'
-          + '<div class="boot-empty-d">首次使用需要先下载剧情与美术资源（约 11 GB）。'
+          + '<div class="boot-empty-d">首次使用需要先下载剧情与美术资源（约 8 GB）。'
           + '在桌面版里双击 <b>TerraStory.exe</b> 会提示开始下载；'
           + '源码运行时执行 <code>python pipeline/bootstrap.py</code>。</div>'
           + '<div class="boot-empty-r">下载完成后刷新本页即可。</div>';

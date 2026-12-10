@@ -42,8 +42,12 @@ from . import config
 GB = 1024 ** 3
 MB = 1024 ** 2
 
-# 体积口径与 pipeline/bootstrap.py 的 SIZE_HINT 对齐（library+assets+voices+sim）
-EST_ASSETS = 11 * GB
+# 体积口径与 pipeline/bootstrap.py 的 SIZE_HINT 对齐
+# （library + story + assets + voices + sim）。实测全量约 7.8 GB：
+#   library 1.11 + assets 6.53 + story 0.06 + voices 0.11 + sim 0.004
+# 旧口径 11 GB 把开发机 data/voices/.cache 里的 faster-whisper 模型（2.9 GB）
+# 也算成「用户的参考音色」，于是首启进度永远停在 70% 左右。
+EST_ASSETS = 8.2 * GB
 EST_MODEL = int(8.3 * GB)          # GLM-TTS 权重约 8.3 GB（+ 代码几十 MB）
 EST_INDEXES = 30 * MB
 
@@ -119,11 +123,16 @@ def disk_free(path: Path) -> int:
 
 # ---------------------------------------------------------------- 路径 / 就绪判断
 def assets_bytes() -> int:
-    """和 bootstrap 的 11 GB 口径一致：library + assets + voices + sim。"""
+    """和 bootstrap 的口径一致：library + story + assets + voices + sim。
+
+    ``data/voices/.cache`` 不算：里面是 charword_table / faster-whisper 之类
+    的中间物（开发机上能到 2.9 GB），不是用户下载的参考音色。
+    """
     return (
         dir_bytes(config.LIBRARY)
+        + dir_bytes(config.DATA / "story")
         + dir_bytes(config.DATA / "assets")
-        + dir_bytes(config.VOICES)
+        + dir_bytes(config.VOICES, skip_top=(".cache",))
         + dir_bytes(config.DATA / "sim")
     )
 
@@ -142,10 +151,26 @@ def assets_ready() -> bool:
         return False
     if count_files(config.VOICES, "*.wav") < 10:
         return False
+    # 旁白 / NPC 池的固定音色（首启从公共仓 seed 下载）。缺了配音会退到
+    # 「随便一个干员音色」的兜底，旁白和 NPC 的听感都不对。
+    for vid in ("_npc", "end_admin_f", "end_admin_m"):
+        if not (config.VOICES / f"{vid}.wav").is_file():
+            return False
+        if not (config.VOICES / f"{vid}.txt").is_file():
+            return False
     if count_files(config.DATA / "assets" / "characters", "*") < 1:
         return False
     if count_files(config.DATA / "assets" / "background", "*") < 1:
         return False
+    # 演出剧本（data/story）是「演出回放」的必需品：章节正文和演出脚本是两套
+    # 数据，缺了就会点演出直接 text 404。按「本地章节数」的 90% 卡下限 ——
+    # 上游个别章节确实没有剧本（实测 6 份），不能要求 1:1。
+    scenes = count_files(config.SCENE, "*.json")
+    if scenes:
+        story = (sum(1 for _ in (config.DATA / "story").rglob("*.txt"))
+                 if (config.DATA / "story").is_dir() else 0)
+        if story < scenes * 0.9:
+            return False
     return assets_bytes() >= int(EST_ASSETS * 0.6)
 
 
@@ -592,7 +617,7 @@ def _run_bootstrap(job: Job, key: str) -> None:
     """跑 pipeline/bootstrap.py（素材 / 索引），按盘上字节或步骤数算进度。"""
     item = job.items[key]
     if key == "assets":
-        only = "library,assets,voices,simdata"
+        only = "library,story,assets,voices,simdata"
         total = EST_ASSETS
     else:
         # 有立绘才带 thumbs（否则 build_thumbs 会因为缺 characters 失败）
@@ -610,7 +635,7 @@ def _run_bootstrap(job: Job, key: str) -> None:
     if job.force and key == "assets":
         # 让 bootstrap 重新检查每一步；fetch_* 自己幂等，已存在的文件不会重下，
         # 只有新章节 / 缺失 / 损坏的文件才补。剧情更新的入口就是这个。
-        cmd += ["--force", "library,assets,voices,simdata"]
+        cmd += ["--force", "library,story,assets,voices,simdata"]
     elif job.force and key == "indexes":
         # 素材更新后索引必须重建，否则搜索 / 缩略图还是旧的
         cmd += ["--force", "search_index,pinyin_index,thumbs"]
@@ -755,6 +780,11 @@ def _run_model(job: Job) -> None:
 def _humanize(job: Job, key: str) -> str:
     text = "\n".join(job.log[-60:])
     free = disk_free(ROOT)
+    # 工程性错误（不是网络/磁盘）：别让用户以为「再点一次就会好」。
+    if re.search(r"FileNotFoundError|No such file or directory|Errno 2", text):
+        return ("素材/索引步骤写文件失败（目录不存在或没有写权限）。"
+                "这是程序错误，不是网络问题；请把 logs 里的最后几行发出来。"
+                "点「重试」会从断点继续。")
     if _DISK_PAT.search(text):
         return (
             "磁盘空间不足：" + (f"现在只剩 {human(free)}。" if free >= 0 else "")

@@ -245,3 +245,67 @@ schtasks /run /tn ts_xxx
 Electron 探到已有服务就不新起 uvicorn。改完后端代码后**必须确认**
 `55870` 之类端口上没有残留进程，否则你以为在测新代码。
 
+### 演出剧本（`data/story`）是独立的一步，漏了就会 `text 404`
+
+`web/sim/host.html` 的演出引擎读的是 **ScenarioSimulator 原始 DSL**
+（`data/story/<asset>.txt`，asset 来自 `data/library/scene/*.json` 的
+`lines[].source.asset`）。它和章节正文 / 演出数据（`library/scene`、
+`library/media`）是三套数据。v0.1.4 的发布链路只下了后两套，于是便携包
+「正文能读、一点演出就 404」。
+
+- 下载脚本：`pipeline/fetch_story_text.py`（只下本地章节引用的约 2000 份，
+  源是 ArknightsGamedata，带两个 GitHub 镜像兜底）
+- bootstrap 步骤名：`story`，在 `library` 之后、`assets` 之前；
+  `terrastory/setup.py` 的 assets 任务必须把 `story` 带上
+- `pack/build_pack.py` 的 `PIPELINE_FILES` / `REQUIRED` 都要有它
+- `terrastory/setup.py::assets_ready()` 按章节数的 90% 卡下限（上游确实
+  有 6 份剧本不存在）
+
+### 体积口径不要包含 `data/voices/.cache`
+
+`data/voices` 全量参考音色只有 **约 110 MB**（400 多个 24kHz 单声道 wav）。
+开发机上 `.cache/asr/faster-whisper-large-v3/model.bin` 有 2.9 GB，把它算进
+「用户要下的参考音色」会让 `EST_ASSETS` 虚高到 11 GB：真实素材下完了，进度
+也只到 70%，而且 bootstrap 会误报「voices 明显小于预期」。
+`setup.assets_bytes()` 用 `skip_top=(".cache",)`、bootstrap 的 `dir_stat()`
+对 voices 步骤同样跳过 `.cache`。真实全量约 **7.8 GB**。
+
+### 官方角色表文件名：下载的是 `character_table_cn.json`
+
+`pipeline/build_name_map.py` 首启下载并缓存的是
+`data/library/character_table_cn.json`（旧开发机手工放的是
+`character_table.json`）。`library.char_names()`、`build_pinyin_index.py`
+都要**先认 `_cn`**。只认旧名字的后果（v0.1.4 实测）：
+
+* 配音页音色名退回剧本临时称呼（诗怀雅 → 富家女）
+* `_voice_candidates` 的编号回退全废，煌（`char_017_homura_3`）掉进 NPC 池
+
+另外 `library.name_to_char()` 用官方名在运行期兜底：即使 `name_map.json`
+是旧版 / 建表时 GitHub 不通，名字对得上也能拿到本人音色。
+
+### 旁白 / NPC 参考音色走公共仓 seed 下载
+
+`_npc`（佩丽卡）和 `end_admin_f/m`（终末地管理员）不是干员语音，`fetch_voices.py`
+不产它们；开发脚本 `fetch_endfield_voices.py` 从 B 站语音集切（要 yt-dlp + ffmpeg
++ whisper，不能进发布链路）。成品（3×wav+txt，约 550 KB）放在
+`pipeline/seed/voice_refs/`（带 `provenance.json` 记录 BV/起始秒/文本），首启由
+`pipeline/fetch_reserved_voices.py` 下载到 `data/voices/`：
+
+* bootstrap 的 `voices` 步骤 = `fetch_voices.py` + `fetch_reserved_voices.py`
+* 下载源是**公共仓** raw + 两个镜像（`ghfast.top` / `gh-proxy.com`）；
+  改完这些 seed 文件要 `python pipeline/sync_public.py --push` 推公共仓，
+  否则新装用户下载 404
+* 打包**不带**这个目录（`pipeline/seed` 不在 `PIPELINE_FILES`），包里也没有音频
+* `setup.assets_ready()` 要求这三个 wav+txt 存在；`library.npc_fallback_voice()`
+  只是最后兜底（缺了会用稳定挑出的干员音色，并在后端日志告警）
+
+### 便携包默认单个 zip（只发网盘）
+
+`pack/build_pack.py --split-cap-gb` 默认 **0 = 不切分**：整包一个 zip，直接传网盘。
+只有要发 GitHub Release（单文件 2 GiB 上限）时才传 `--split-cap-gb 1.90`，
+此时最后一片带 `PART2.ok`、README/启动器会改成「所有分片解压到同一目录」的说明。
+
+### 用户内容/中间物不要进体积口径，也不要进包
+
+打包审计会删 `app/data`、`data/`、`logs/` 和所有音频；可参考
+`pack/build_pack.py::purge_user_content()`。素材一律由首启下载产生。

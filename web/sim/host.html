@@ -550,7 +550,20 @@
       asset = (lines[i].source && lines[i].source.asset) || '';
     }
     if (!asset) throw new Error('章节里找不到剧本 asset：' + scene);
-    var txt = await api('story/' + asset + '.txt', 'text');
+    /* 剧本原文（DSL）和章节正文是两套数据：data/story/<asset>.txt 缺了会 404。
+       别把裸 `text 404` 甩给用户 —— 告诉他去哪补（准备页「检查更新 / 修复」）。 */
+    var txt;
+    try {
+      txt = await api('story/' + asset + '.txt', 'text');
+    } catch (e) {
+      if (e && / 404\b/.test(String(e.message || ''))) {
+        throw new Error('演出剧本没有下载：data/story/' + asset + '.txt\n\n'
+          + '请回到「准备」页，点「检查更新 / 修复」，把演出剧本补齐后再进演出。\n'
+          + '（正文能读、只有演出缺脚本，就是这一类）');
+      }
+      throw e;
+    }
+
 
     var shake = stripEndlessShake(txt);
     if (shake.dropped) console.log('[host] 已过滤无限 [CameraShake]', shake.dropped, '处（?shake=1 可恢复）');

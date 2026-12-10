@@ -42,7 +42,7 @@
     indexes: '重建索引',
   };
   const EST_FALLBACK = {
-    assets: '约 11 GB',
+    assets: '约 8 GB',
     model: '约 8.3 GB',
     indexes: '约 30 MB',
   };

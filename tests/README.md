@@ -133,7 +133,7 @@ python pack/build_pack.py --edition full --skip-pack-test  # 临时跳过产物�
 ## 覆盖不到什么（别把「全绿」当无敌）
 
 - **TTS 出声**：`/api/dub` 只验证接口契约/任务状态，不真的合成音频（要 GPU + 权重，几分钟起步）。
-- **11 GB 素材下载**：`pipeline/bootstrap.py` 的下载、断点、分片解压不在测试里。
+- **8 GB 素材下载**：`pipeline/bootstrap.py` 的下载、断点、分片解压不在测试里。
 - **Electron 窗口本身**：产物测试只起包内 `runtime/python` + uvicorn，再用 Chrome 开
   `http://127.0.0.1:<port>`；`TerraStory.exe` 的窗口、`tstory://` 协议、preload IPC、
   安装/杀软/低完整性 ACL 这些不测（但包内 Python/依赖/oss/web 静态和演出页已覆盖）。

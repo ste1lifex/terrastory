@@ -1,0 +1,29 @@
+{
+ "end_admin_f": {
+  "name": "女管理员",
+  "sourceUrl": "https://www.bilibili.com/video/BV1pNfNBhE33",
+  "start": 35.72,
+  "dur": 2.36,
+  "text": "我常在梦中遇见一片无垠的海。",
+  "videoTitle": "管理员（女）EndminF 干员语音（中） CV：木雅瑞林【终末地】",
+  "videoAuthor": "响亮又好记的名字",
+  "sr": 24000
+ },
+ "end_admin_m": {
+  "name": "男管理员",
+  "sourceUrl": "https://www.bilibili.com/video/BV1RYdLB3Ems",
+  "start": 237.52,
+  "dur": 2.43,
+  "text": "这里就是西天师提到的区域吧。",
+  "videoTitle": "怒音听爽了-男管理员(cv杨超然)主线角色语音纯享-<明日方舟：终末地>「春晓时」",
+  "videoAuthor": "_西米露___",
+  "sr": 24000
+ },
+ "_npc": {
+  "name": "佩丽卡（Endfield）",
+  "sourceUrl": "(人工切选，见 README)",
+  "text": "通过干员测试的时候,当上监督的时候,我都会去探望沉睡中的管理员。",
+  "dur": 6.74,
+  "sr": 24000
+ }
+}

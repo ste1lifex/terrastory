@@ -184,7 +184,14 @@ def build(progress=print) -> dict:
     entries: dict[str, dict] = {}
 
     lib = config.LIBRARY
-    chapter_table = lib / "character_table.json"
+    # 便携包只会下载 character_table_cn.json（build_name_map.py 的缓存名）；
+    # character_table.json 是旧开发机上的文件名。两个都认，否则发布版的
+    # 拼音搜索会完全没有干员名。
+    chapter_table = next(
+        (lib / nm for nm in ("character_table_cn.json", "character_table.json")
+         if (lib / nm).is_file()),
+        lib / "character_table.json",
+    )
     catalog_file = lib / "catalog.json"
     name_map_file = config.VOICES / "name_map.json"
 
@@ -192,7 +199,7 @@ def build(progress=print) -> dict:
     if chapter_table.is_file():
         chars = _load_json(chapter_table)
     else:
-        progress(f"[pinyin] 缺 {chapter_table}，跳过干员名")
+        progress(f"[pinyin] 缺 character_table（cn）.json，跳过干员名")
 
     name_map: dict = {}
     if name_map_file.is_file():

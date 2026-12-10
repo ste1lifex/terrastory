@@ -415,5 +415,42 @@ class ApiTest(unittest.TestCase):
         self.assertGreater(r.json().get("count", 0), 0)
 
 
+# ------------------------------------------------------------------ 本地库（不经过后端）
+class CharNamesSourceTest(unittest.TestCase):
+    """回归：便携包只会下载 ``character_table_cn.json``。
+
+    v0.1.4 的 ``char_names()`` 只认 ``character_table.json``（老开发机手工放的），
+    发布版永远拿到空表 → 配音页把「诗怀雅」显示成剧本里的临时称呼「富家女」，
+    ``_voice_candidates`` 的编号回退也全废（煌的化名立绘找不到本人）。
+    """
+
+    def test_prefers_cn_table(self) -> None:
+        import shutil
+        import tempfile
+        sys.path.insert(0, str(ROOT))
+        from terrastory import library
+
+        tmp = Path(tempfile.mkdtemp(prefix="ts_char_table_"))
+        old = library.config.LIBRARY
+        clears = (library.char_names, library.name_to_char, library._number_index,
+                  library.voice_labels, library.voice_catalog)
+        try:
+            (tmp / "character_table_cn.json").write_text(
+                json.dumps({"char_017_huang": {"name": "煌"}},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+            library.config.LIBRARY = tmp
+            for fn in clears:
+                fn.cache_clear()
+            self.assertEqual(library.char_names().get("char_017_huang"), "煌")
+            self.assertEqual(library.name_to_char().get("煌"), "char_017_huang")
+        finally:
+            library.config.LIBRARY = old
+            for fn in clears:
+                fn.cache_clear()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

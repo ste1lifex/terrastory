@@ -48,8 +48,14 @@ STATE_VERSION = 1
 # 各块「做完了应该有多大」的量级（只用于磁盘预估和体检的「偏小」提醒，不是硬校验）
 SIZE_HINT = {
     "library": 1.16 * GB,
+    # 演出引擎要的剧本原文（data/story，约 2000 份 / 62 MB）。它和章节正文是
+    # 两套数据，发布链路以前漏了这一步 → 便携包进演出就 `text 404`。
+    "story": 70 * MB,
     "assets": 7.01 * GB,
-    "voices": 3.50 * GB,
+    # 参考音色是 400 多个 24kHz 单声道 wav（全量约 110 MB）+ 文本/缓存，
+    # **不是** 3.5 GB —— 旧口径把开发机 data/voices/.cache 里的
+    # faster-whisper 模型（2.9 GB）也算进去了，结果首启进度永远卡在 70%。
+    "voices": 0.20 * GB,
     "simdata": 4.0 * MB,
     "search_index": 21 * MB,
     "pinyin_index": 0.30 * MB,
@@ -76,8 +82,12 @@ def human(n: float) -> str:
     return f"{n:.2f} TB"
 
 
-def dir_stat(path: Path) -> tuple[int, int]:
-    """(文件数, 字节数)。不算目录项，符号链接失败就跳过。"""
+def dir_stat(path: Path, skip_top: tuple[str, ...] = ()) -> tuple[int, int]:
+    """(文件数, 字节数)。不算目录项，符号链接失败就跳过。
+
+    ``skip_top`` 只跳过 path 的顶层子目录（如 data/voices/.cache 里的
+    faster-whisper 模型），不算进「这一步该多大」。
+    """
     if not path.exists():
         return 0, 0
     if path.is_file():
@@ -87,7 +97,9 @@ def dir_stat(path: Path) -> tuple[int, int]:
             return 0, 0
     files = 0
     size = 0
-    for base, _dirs, names in os.walk(path):
+    for base, dirs, names in os.walk(path):
+        if skip_top and Path(base) == path:
+            dirs[:] = [d for d in dirs if d not in skip_top]
         for f in names:
             try:
                 size += os.path.getsize(os.path.join(base, f))
@@ -169,6 +181,19 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
             keys=["library/catalog.json", "library/scene", "library/media"],
         ),
         Step(
+            name="story",
+            title="演出剧本原文（data/story）",
+            short="演出剧本",
+            # 剧本是小文件（~20 KB×2000），源是 GitHub raw / 镜像，不走 CDN
+            # 那套 0.12s 全局节流；脚本默认 0.05s，全量约 2 分钟。
+            cmds=[_py("pipeline/fetch_story_text.py",
+                      "--workers", str(min(int(workers), 8)))],
+            keys=["story"],
+            # 只下「本地已镜像章节引用的」约 2000 份；从 ArknightsGamedata 拉，
+            # 和章节正文（library）不是一回事，漏了就会 text 404。
+            note="演出回放要读剧本 DSL；按本地章节清单补，已下载的跳过",
+        ),
+        Step(
             name="assets",
             title="立绘 / 背景 / CG / 音频（PRTS CDN）",
             short="立绘与音频",
@@ -193,8 +218,13 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
             name="voices",
             title="参考音色（PRTS voice_cn）",
             short="参考音色",
-            cmds=[_py("pipeline/fetch_voices.py",
-                      "--workers", str(min(int(workers), 8)))],
+            cmds=[
+                _py("pipeline/fetch_voices.py",
+                    "--workers", str(min(int(workers), 8))),
+                # 旁白 / NPC 池的三个固定音色（_npc + 两个管理员）不在干员
+                # 语音里：成品放在公共仓 seed，首启下载（包里不许带音频）。
+                _py("pipeline/fetch_reserved_voices.py"),
+            ],
             keys=["voices", "voices/aliases.json"],
         ),
         Step(
@@ -281,7 +311,9 @@ def probe_step(step: Step) -> dict:
             info["missing"].append(rel)
     # 体积按「步骤自己的目录」来算，而不是把 keys 加起来（会重复算/漏算）
     for rel in step_roots(step.name):
-        f, b = dir_stat(DATA / rel)
+        # .cache 里是 charword_table / faster-whisper 之类的中间物，不参与体积口径
+        skip = (".cache",) if step.name == "voices" else ()
+        f, b = dir_stat(DATA / rel, skip_top=skip)
         info["files"] += f
         info["bytes"] += b
     return info
@@ -291,6 +323,7 @@ def step_roots(name: str) -> list[str]:
     """每步的「体积口径」——只算这步真正新增的东西，避免重复累计。"""
     return {
         "library": ["library"],
+        "story": ["story"],
         "assets": ["assets"],
         "voices": ["voices"],
         "simdata": ["sim"],
@@ -314,6 +347,9 @@ def measure(step: Step) -> dict:
     elif step.name == "voices":
         info["extra"].append(
             f"{count_glob(DATA / 'voices', '*.wav')} 条参考音色")
+    elif step.name == "story":
+        n = sum(1 for _ in (DATA / "story").rglob("*.txt")) if (DATA / "story").is_dir() else 0
+        info["extra"].append(f"{n} 份剧本原文")
     elif step.name == "assets":
         info["extra"].append(
             f"{count_glob(DATA / 'assets' / 'characters', '*')} 组立绘")
@@ -570,7 +606,7 @@ class Runner:
             "warnings": [],
         }
         if after["bytes"] < SIZE_HINT.get(step.name, 0) * 0.4 and step.name in (
-                "library", "assets", "voices", "thumbs"):
+                "library", "story", "assets", "voices", "thumbs"):
             rec["warnings"].append(
                 f"体积 {human(after['bytes'])} 明显小于预期 "
                 f"{human(SIZE_HINT.get(step.name, 0))}，可能只下到了一部分")

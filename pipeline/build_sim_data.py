@@ -220,7 +220,9 @@ def main() -> None:
     args = ap.parse_args()
 
     if not MANIFEST.is_file():
-        raise SystemExit(f"缺少 {MANIFEST}")
+        raise SystemExit(f"缺少 {MANIFEST}（先跑 pipeline/fetch_assets.py --meta）")
+    if not CHAR_META.is_file():
+        raise SystemExit(f"缺少 {CHAR_META}（先跑 pipeline/fetch_assets.py --meta）")
     assets = load_manifest()
     print(f"manifest: {len(assets)} 个资源", flush=True)
 
@@ -230,6 +232,10 @@ def main() -> None:
         "back": build_back_map(assets),
         "audio": build_audio(),
     }
+    # 首启时 data/sim 还不存在（包内不带 data/），write_text 不会自动建目录。
+    # 不建就会 FileNotFoundError，整个 bootstrap 停在这最后一步 —— 用户看到的是
+    # 「进度 70% 卡住 + Errno 2」，其实素材都下完了。
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     print(f"→ {args.out} ({args.out.stat().st_size} 字节)")
 

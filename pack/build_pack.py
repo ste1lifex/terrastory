@@ -14,9 +14,9 @@ r"""泰拉故事 —— Windows 便携整合包构建脚本（可重复执行 / 
         app\                               我们的代码（app.py / terrastory / web / pipeline / desktop）
         tools\selfcheck.py                 自检脚本本体
         tools\*.bat                      命令行排障脚本（check/stop/prepare/start/download-model）
-      terrastory-portable-full-v<VERSION>.part1of2.zip / part2of2.zip
-                                          （>2GB 自动分片；文件名带版本号；
-                                           最后一片带 PART2.ok，只解 part1 可检测）
+      terrastory-portable-full-v<VERSION>.zip（默认单文件，网盘分发用；
+                                           文件名带版本号。GitHub 发版可
+                                           --split-cap-gb 1.90 切分，最后一片带 PART2.ok）
       RELEASE_NOTES_v<VERSION>.md
       SHA256SUMS.txt
       build-result.json / build-result-full.json
@@ -61,8 +61,9 @@ r"""泰拉故事 —— Windows 便携整合包构建脚本（可重复执行 / 
     外部依赖块、main.js 的解释器兜底 / 接管启动器后端），再做一遍通用净化
     （docstring 里的 `F:\commuting\...` 之类），最后全树扫描，`dev_path_hits`
     必须为 0。
-  * **>2 GB 必须分片**：GitHub Release 单文件上限 2 GiB。这里按「写一个文件前
-    先看当前 zip 已写多少字节」切，保证每片 < 2 GiB（`--split-cap-gb`）。
+  * **默认单文件**：只发网盘时整包一个 zip（`--split-cap-gb 0`，默认）。
+    要发 GitHub Release 时传 `--split-cap-gb 1.90`（单文件上限 2 GiB）：
+    按「写一个文件前先看当前 zip 已写多少字节」切，保证每片 < cap。
 """
 from __future__ import annotations
 
@@ -218,9 +219,11 @@ APP_WEB_DIRS = ["web"]
 PIPELINE_FILES = [
     "bootstrap.py",
     "fetch_library.py", "fetch_assets.py", "fetch_voices.py",
+    "fetch_reserved_voices.py",   # 旁白/NPC 参考音色（从公共仓 seed 下载）
     "build_search_index.py", "build_pinyin_index.py", "build_thumbs.py",
     "build_sim_data.py", "build_name_map.py",
     "prts_script.py",
+    "fetch_story_text.py",   # 首启补 data/story 演出剧本
     "fetch_model.py",          # 应用内「准备」页下载配音模型用
 ]
 # pipeline/ 里「有了就带上、没有也不报错」的文件（给并行开发的新脚本用）
@@ -335,6 +338,8 @@ REQUIRED = [
     "app/pipeline/fetch_library.py",
     "app/pipeline/fetch_assets.py",
     "app/pipeline/fetch_voices.py",
+    "app/pipeline/fetch_reserved_voices.py",
+    "app/pipeline/fetch_story_text.py",
     "app/pipeline/build_search_index.py",
     "app/desktop/main.js",
     "app/desktop/preload.js",
@@ -1120,14 +1125,14 @@ README_TXT = """泰拉故事 便携版 v{version}（full）—— 双击 exe 即
 
 开始使用（就一步：双击 exe）
 ----------------------------------------------------------------
-  0) 解压：把**所有分片**都解压到同一个空的可写目录（例：<盘符>:\\TerraStory）。
+  0) 解压：{unpack_line}
      本包不含任何素材与生成内容：剧情/立绘/配音都只在你机器上下载/生成。
      {split_hint}
      不要放在 C:\\Program Files 这类只读位置；也不要解压到任何已有项目的
      目录里（那种目录可能带低完整性 ACL，Electron 会起不来）。
   1) 双击 TerraStory.exe，会直接打开应用窗口。
   2) 首次会显示「准备」页，三块按需下载：
-       ① 剧情与美术素材（约 11 GB）
+       ① 剧情与美术素材（约 8 GB）
        ② 配音模型（约 8.3 GB，用于「生成」页）
        ③ 索引（本地生成）
      三块都就绪后点「进入」；之后想检查剧情更新、补下素材或修复文件，
@@ -1136,15 +1141,7 @@ README_TXT = """泰拉故事 便携版 v{version}（full）—— 双击 exe 即
      配音模型也可以离线放：把权重放进 `_extra\\glm\\weights\\glm_tts`，
      应用会自动识别（或用 `tools\\download-model.bat` 的命令行兜底）。
 
-【最重要】所有分片都要解压到同一个目录
-----------------------------------------------------------------
-  只解压第 1 片会得到一个「看着完整、跑起来报错」的目录：依赖
-  （uvicorn / urllib3 …）被切到后面的分片里。判断方法：
-    · 包根必须有 PART2.ok（只有最后一片带它）
-    · PACK_INFO.json 里的 parts 要等于你下载的分片数
-    · 整个目录应有约 @@FILE_COUNT@@ 个文件 / 约 @@RAW_SIZE@@
-  缺片时启动器会在 app\\data\\.pack-health.json 里记下来，界面会直接提示
-  「安装包不完整」，不会静默崩溃。
+{integrity_section}
 
 命令行排障（可选；普通用户用不到）
 ----------------------------------------------------------------
@@ -1160,8 +1157,8 @@ README_TXT = """泰拉故事 便携版 v{version}（full）—— 双击 exe 即
   TerraStory.exe        启动器（起后端 → 起界面 → 退出清理；不弹对话框）
   _internal\\            启动器自己的依赖（PyInstaller onedir 生成，别删）
   VERSION               版本号（启动器 --version 输出它）
-  PACK_INFO.json        本片是第几片 / 一共几片
-  PART2.ok              完整性标记 —— 只有最后一片带它
+  PACK_INFO.json        版本 / 文件数（分片包还记第几片）
+  PART2.ok              完整性标记 —— 只有分片包的最后一片才有
   runtime\\python\\      内置 CPython {py_ver}（含 torch/transformers 等全部依赖）
   runtime\\electron\\    Electron 运行时
   app\\                  程序本体（app.py / terrastory / web / pipeline / desktop）
@@ -1171,8 +1168,7 @@ README_TXT = """泰拉故事 便携版 v{version}（full）—— 双击 exe 即
 
 常见问题
 ----------------------------------------------------------------
-  * 界面提示「安装包不完整 / 缺依赖」 → 没把所有分片解压到同一个目录；
-    补齐后应有 PART2.ok。
+  * 界面提示「安装包不完整 / 缺依赖」 → {missing_parts_faq}
   * 界面停在「准备」或剧情列表是空的 → 素材还没下完，在界面里继续下载。
   * 配音报「缺权重 / 缺 ckpt」 → 看 tools\\download-model.bat，权重需要自己下。
   * 启动失败 → 跑 TerraStory.exe --check，把最后几行发出来；日志在 app\\logs\\。
@@ -1194,7 +1190,7 @@ DUB_HINT = {
 
 
 def write_launchers(tree: Path, edition: str, split_hint: str,
-                    launcher: dict | None = None) -> None:
+                    launcher: dict | None = None, split: bool = False) -> None:
     log("【8/9】写启动器脚本与说明")
     files = {
         "start.bat": START_BAT,
@@ -1208,9 +1204,37 @@ def write_launchers(tree: Path, edition: str, split_hint: str,
     for name, text in files.items():
         (tools / name).write_text(text, encoding="utf-8", newline="\r\n")
     launcher = launcher or {}
+    if split:
+        unpack_line = ("把**所有分片**都解压到同一个空的可写目录"
+                       "（例：<盘符>:\\TerraStory）。")
+        integrity_section = (
+            "【最重要】所有分片都要解压到同一个目录\n"
+            "----------------------------------------------------------------\n"
+            "  只解压第 1 片会得到一个「看着完整、跑起来报错」的目录：依赖\n"
+            "  （uvicorn / urllib3 …）被切到后面的分片里。判断方法：\n"
+            "    · 包根必须有 PART2.ok（只有最后一片带它）\n"
+            "    · PACK_INFO.json 里的 parts 要等于你下载的分片数\n"
+            "    · 整个目录应有约 @@FILE_COUNT@@ 个文件 / 约 @@RAW_SIZE@@\n"
+            "  缺片时启动器会在 app\\data\\.pack-health.json 里记下来，界面会直接\n"
+            "  提示「安装包不完整」，不会静默崩溃。")
+        missing_faq = ("没把所有分片解压到同一个目录；补齐后应有 PART2.ok。")
+    else:
+        unpack_line = "把 zip 解压到一个空的可写目录（例：<盘符>:\\TerraStory）。"
+        integrity_section = (
+            "包完整性\n"
+            "----------------------------------------------------------------\n"
+            "  整包是**单个 zip**，解压即用；PACK_INFO.json 里 parts=1。\n"
+            "  解压后整个目录应有约 @@FILE_COUNT@@ 个文件 / 约 @@RAW_SIZE@@。\n"
+            "  解压不完整时启动器会在 app\\data\\.pack-health.json 里记下来，\n"
+            "  界面会直接提示「安装包不完整」，不会静默崩溃。")
+        missing_faq = ("zip 没解压完整（或被杀软隔离了文件）；重新解压一次，"
+                       "解压后应有约 @@FILE_COUNT@@ 个文件。")
     readme = README_TXT.format(
         version=VERSION, py_ver=PY_VER,
         split_hint=split_hint, dub_hint=DUB_HINT.get(edition, ""),
+        unpack_line=unpack_line,
+        integrity_section=integrity_section,
+        missing_parts_faq=missing_faq,
         build_time=time.strftime("%Y-%m-%d %H:%M:%S"),
         exe_name=EXE_NAME,
         exe_size=(human(launcher.get("total_bytes") or launcher["bytes"])
@@ -2043,17 +2067,31 @@ def list_entries(tree: Path) -> list[str]:
 
 
 def plan_split(tree: Path, entries: list[str], cap: int) -> int:
-    """按预估压缩率快速判断要几片（实际切分以字节实时判断）。"""
+    """按预估压缩率快速判断要几片（实际切分以字节实时判断）。
+
+    ``cap <= 0`` = 不切分：网盘只收单个 zip，默认就是这种。
+    """
+    if cap <= 0:
+        return 1
     total = sum(est_compressed(tree / e) for e in entries)
     return max(1, -(-total // cap))
 
 
 def write_zips(tree: Path, edition: str, cap: int) -> list[dict]:
-    """打 zip。按「写下一个文件前先看当前片已写多少字节」切，保证每片 < cap。"""
+    """打 zip。按「写下一个文件前先看当前片已写多少字节」切，保证每片 < cap。
+
+    ``cap <= 0`` 时不切分，产出单个 zip（网盘分发用）。
+    """
     entries = list_entries(tree)
     prefix = tree.name + "/"
+    single = cap <= 0
+    if single:
+        cap = 1 << 62          # 实际等于「无限大」，永远不会触发切分
     n_est = plan_split(tree, entries, cap)
-    log(f"  打包 {len(entries)} 个文件（预估 {n_est} 片，上限 {human(cap)}/片）")
+    if single:
+        log(f"  打包 {len(entries)} 个文件（单片，不切分）")
+    else:
+        log(f"  打包 {len(entries)} 个文件（预估 {n_est} 片，上限 {human(cap)}/片）")
     # 同目录的文件尽量落在同一片（torch\\lib 这种大目录不会被无谓拆散）
     ordered = sorted(entries, key=lambda e: (e.rsplit("/", 1)[0], e))
 
@@ -2150,8 +2188,12 @@ def write_zips(tree: Path, edition: str, cap: int) -> list[dict]:
         })
         log(f"  → {name}: {part['files']} 个文件 / {human(size)}")
         if size > 2 * 1024 ** 3:
-            log(f"  !! {name} 超过 2 GiB（GitHub Release 单文件上限），"
-                f"用 --split-cap-gb 调小后重跑")
+            if m > 1:
+                log(f"  !! {name} 超过 2 GiB（GitHub Release 单文件上限），"
+                    f"用 --split-cap-gb 调小后重跑")
+            else:
+                log(f"  · 单文件 {human(size)}（> 2 GiB）：走网盘分发没问题；"
+                    f"要发 GitHub Release 请用 --split-cap-gb 1.90")
     if m == 1:
         log("  → 单片，不需要分片")
     else:
@@ -2241,7 +2283,7 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "不用 pip、不用配环境变量** |",
         "| ✅ Electron 运行时 | 双击 `TerraStory.exe` 就是完整桌面程序 |",
         "| ❌ **不含任何素材** | 首次打开进入界面里的「准备」向导，点按钮下载"
-        "约 **11 GB**（剧情库 / 立绘 / 背景 / CG / 音频 / 参考音色）并建索引 |",
+        "约 **8 GB**（剧情库 / 演出剧本 / 立绘 / 背景 / CG / 音频 / 参考音色）并建索引 |",
         "| ❌ **不含 TTS 模型** | GLM-TTS 权重 8.3 GB 在应用「准备」页**一键下载**"
         "（ModelScope 优先、HuggingFace/hf-mirror 回退，断点续传）；"
         "也可以离线放到 `_extra\\glm`，应用会自动识别 |",
@@ -2287,7 +2329,7 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "`C:\\Program Files`；也别解压到已有项目目录里（可能带低完整性 ACL，"
         "Electron 会起不来）。",
         "2. **双击 `TerraStory.exe`** —— 首次打开进入界面里的「准备」向导，"
-        "素材（约 11 GB）和模型都在页面里点按钮下载，进度、失败重试都在界面里；"
+        "素材（约 8 GB）和模型都在页面里点按钮下载，进度、失败重试都在界面里；"
         "下载可以中断，下次接着来。",
         "3. 之后每次双击 `TerraStory.exe` 即可。",
         "",
@@ -2398,7 +2440,7 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
     # 旧的中文名说明别再留着
     for old in OUT.glob("发行说明_v*.md"):
         old.unlink()
-    log(f"  → {name}（{n} 个分片）")
+    log(f"  → {name}（{n} 个压缩包）" if n == 1 else f"  → {name}（{n} 个分片）")
 
 
 def write_sha256sums(zips: list[dict] | None = None) -> None:
@@ -2678,15 +2720,16 @@ def build_one(edition: str, args: argparse.Namespace) -> dict:
 
     cap = int(args.split_cap_gb * GB)
     n_est = plan_split(tree, list_entries(tree), cap)
-    split_hint = ("压缩包有一个分片，解压即用。")
-    if n_est > 1:
+    split = n_est > 1
+    split_hint = ("压缩包是单个 zip，解压即用。")
+    if split:
         split_hint = (f"本版压缩包分成 {n_est} 个分片（part1of{n_est} …），"
                       f"**每个都要解压到同一个目录**，只解一个会缺文件。")
     zips: list[dict] = []
     launcher: dict = {}
     if not args.skip_exe:
         launcher = build_launcher_exe(tree)
-    write_launchers(tree, edition, split_hint, launcher)
+    write_launchers(tree, edition, split_hint, launcher, split=split)
     purge_user_content(tree)          # 清掉运行期残留（data/logs/音频）
     acl = normalize_tree_acls(tree)
     glm_code = resolve_glm_code(getattr(args, "glm_code", None))
@@ -2748,8 +2791,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="只打包已有的目录树（配合 --no-zip 分阶段构建）")
     ap.add_argument("--finalize-only", action="store_true",
                     help="只写 build-result/发行说明（配合 --zip-only）")
-    ap.add_argument("--split-cap-gb", type=float, default=1.90,
-                    help="每片压缩包上限 GiB（默认 1.90，GitHub 上限 2 GiB）")
+    ap.add_argument("--split-cap-gb", type=float, default=0.0,
+                    help="每片压缩包上限 GiB；0=不切分、单个 zip（默认，网盘用），"
+                         "GitHub Release 发版传 1.90")
     ap.add_argument("--site-packages", default=None,
                     help="开发环境 site-packages（默认 GLM 环境）")
     ap.add_argument("--skip-exe", action="store_true",

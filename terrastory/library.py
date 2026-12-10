@@ -201,15 +201,28 @@ def line_text(line: dict, lang: str = "zh") -> str:
 # ---------------------------------------------------------------- 人物名表
 @lru_cache(maxsize=1)
 def char_names() -> dict[str, str]:
-    """charId -> 中文名（来自 gamedata 的 character_table）。"""
-    p = config.LIBRARY / "character_table.json"
-    if not p.is_file():
-        return {}
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {}
-    return {k: (v.get("name") or "").strip() for k, v in d.items()}
+    """charId -> 中文名（来自 gamedata 的 character_table）。
+
+    目录里可能有两个文件名：``character_table.json``（老开发机手工放的）和
+    ``character_table_cn.json``（``pipeline/build_name_map.py`` 在首启 pinyin
+    步骤下载的那个）。**便携包只会产生后者** —— 以前这里只读前者，于是发布版
+    ``char_names()`` 永远是空的：
+      * 配音页音色名退回剧本里的临时称呼（诗怀雅 → 富家女）；
+      * ``_voice_candidates`` 的「按编号回退」全部失效（煌的化名立绘
+        char_017_homura_3 找不到 char_017_huang）。
+    """
+    for name in ("character_table_cn.json", "character_table.json"):
+        p = config.LIBRARY / name
+        if not p.is_file():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(d, dict) and d:
+            return {k: (v.get("name") or "").strip()
+                    for k, v in d.items() if isinstance(v, dict)}
+    return {}
 
 
 # ---------------------------------------------------------------- 播放序列
@@ -232,6 +245,25 @@ def name_map() -> dict[str, str]:
     except Exception:  # noqa: BLE001
         return {}
     return {k: (v.get("charId") or "") for k, v in raw.items() if v.get("charId")}
+
+
+@lru_cache(maxsize=1)
+def name_to_char() -> dict[str, str]:
+    """官方角色名 -> charId（``char_names()`` 的反查）。
+
+    运行期兜底，不依赖 name_map.json 是否完整：官方表是权威名字，id 也一定
+    是正式 charId。便携包首启时如果 GitHub 拉不下来、或旧版 name_map 还没重建，
+    只靠「投票」补不出首次登场 / 化名立绘的角色（实测：煌的立绘是
+    char_017_homura_3，投票按 slug 找不到音色 → 整条被丢弃，只剩联网下载的
+    角色表能补她）。名字对上了就直接用她自己的参考音色。
+    """
+    out: dict[str, str] = {}
+    for cid, nm in char_names().items():
+        nm = (nm or "").strip()
+        if not nm or not cid.startswith("char_"):
+            continue
+        out.setdefault(nm, cid)
+    return out
 
 
 @lru_cache(maxsize=None)
@@ -371,6 +403,39 @@ def speaker_of(line: dict) -> tuple[str, str | None]:
 # 这些角色基本没在方舟本体出现，用来配无名 NPC / 旁白不会和干员撞车。
 NARRATION_VOICE = "_npc"                 # 旁白：佩丽卡（data/voices/_npc.wav）
 
+_FALLBACK_WARNED = [False]
+
+
+def _warn_missing_narration(vid: str) -> None:
+    if _FALLBACK_WARNED[0]:
+        return
+    _FALLBACK_WARNED[0] = True
+    print(f"[voice] 缺少 data/voices/_npc.wav（终末地参考音色），"
+          f"旁白 / NPC 暂用 {vid} 代替；补齐参考音色并重启后恢复", flush=True)
+
+
+@lru_cache(maxsize=1)
+def npc_fallback_voice() -> str:
+    """旁白 / NPC 的兜底参考音色。
+
+    正常安装有 ``data/voices/_npc.wav``（佩丽卡）→ 永远返回 ``_npc``，行为不变。
+    便携包不带 ``data/``，``_npc`` / ``end_admin_*`` 由首启的
+    ``pipeline/fetch_reserved_voices.py`` 从公共仓 seed 下载；下载失败时退回
+    一个稳定的干员音色，先保证能出声（否则 VoiceBank 会直接 FileNotFoundError）。
+    """
+    if (config.VOICES / f"{NARRATION_VOICE}.wav").is_file():
+        return NARRATION_VOICE
+    cands = sorted(
+        p.stem for p in config.VOICES.glob("char_*.wav")
+        if (config.VOICES / f"{p.stem}.txt").is_file()
+    )
+    if cands:
+        h = int(hashlib.md5(b"npc-fallback").hexdigest()[:8], 16)
+        vid = cands[h % len(cands)]
+        _warn_missing_narration(vid)
+        return vid
+    return NARRATION_VOICE
+
 # 「再旅者」= 终末地里和方舟本体是同一个人的角色（同一 CV / 同一角色）。
 # 用它们配无名 NPC 会和干员本人撞声（演员表和观众都分不清），所以从 NPC 池里剔除。
 # 只有这 7 个，其余（洛茜 end_rossi、陈千语的 aft 后代角色等）都安全。
@@ -428,12 +493,12 @@ def npc_pool_kind(name: str) -> str:
 def _stable_pick(name: str, pool: list[str]) -> str:
     """稳定哈希挑音色：同一个名字永远落在同一个音色上。"""
     if not pool:
-        return "_npc"
+        return npc_fallback_voice()
     h = int(hashlib.md5(name.encode("utf-8")).hexdigest()[:8], 16)
     for cand in (pool[h % len(pool)],) + tuple(pool):
         if (config.VOICES / f"{cand}.wav").is_file():
             return cand
-    return "_npc"
+    return npc_fallback_voice()
 
 
 def legacy_npc_voice(name: str) -> str:
@@ -533,7 +598,7 @@ def _pick_npc_voice(name: str) -> str:
     这种条目会被就地改成过滤后池子里的合法音色。
     """
     if not name:
-        return NARRATION_VOICE
+        return npc_fallback_voice()
     vid = npc_cast().get(name)
     if vid and vid not in NPC_RECAST and (config.VOICES / f"{vid}.wav").is_file():
         # 性别线索优先于表：表里若写着与线索矛盾的性别，重新分配
@@ -563,7 +628,7 @@ def voice_for(line: dict) -> tuple[str, str]:
                 return cand, "operator"
     # 立绘是无名 NPC，但剧本给了有名角色 -> 按名字反查该角色的主力干员
     if name:
-        named = name_map().get(name)
+        named = name_map().get(name) or name_to_char().get(name)
         if named:
             for cand in _voice_candidates(named):
                 if (config.VOICES / f"{cand}.wav").is_file():
@@ -574,7 +639,8 @@ def voice_for(line: dict) -> tuple[str, str]:
         parts = [x for x in re.split(r"[&＆+＋/／、]", name) if x.strip()]
         if len(parts) > 1:
             for part in parts:
-                pv = name_map().get(part.strip())
+                pv = (name_map().get(part.strip())
+                      or name_to_char().get(part.strip()))
                 if not pv:
                     continue
                 for cand in _voice_candidates(pv):
@@ -582,7 +648,7 @@ def voice_for(line: dict) -> tuple[str, str]:
                         return cand, "operator-by-composite"
     if name:
         return _pick_npc_voice(name), "npc"
-    return NARRATION_VOICE, "narration"
+    return npc_fallback_voice(), "narration"
 
 
 # ---------------------------------------------------------------- 配音计划
@@ -622,7 +688,7 @@ def build_cast(scene_id: str, lang: str = "zh") -> dict:
                         "i": idx,
                         "type": "choice",
                         "speaker": "选择",
-                        "voice": "_npc",
+                        "voice": npc_fallback_voice(),
                         "why": "choice",
                         "text": text,
                     }
