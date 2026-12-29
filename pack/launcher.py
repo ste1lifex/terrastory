@@ -60,7 +60,8 @@ FROZEN = bool(getattr(sys, "frozen", False))
 
 def _root() -> Path:
     env = os.environ.get("TERRASTORY_ROOT")
-    if env:
+    # 构建探针可能从临时目录运行副本。正常便携版绝不能被旧环境变量指去别的安装。
+    if env and (not FROZEN or sys.argv[1:2] == ["--probe"]):
         return Path(env).resolve()
     if FROZEN:
         return Path(sys.executable).resolve().parent
@@ -232,7 +233,10 @@ def app_version() -> str:
 
 def pack_info() -> dict:
     try:
-        return json.loads(PACK_INFO.read_text(encoding="utf-8"))
+        info = json.loads(PACK_INFO.read_text(encoding="utf-8"))
+        if not isinstance(info, dict) or type(info.get("parts", 0)) is not int or info.get("parts", 0) < 0:
+            return {"parts": 0, "invalid": True}
+        return info
     except (OSError, ValueError):
         return {}
 
@@ -245,6 +249,8 @@ def pack_completeness_problem() -> str:
     能给出明确提示，而不是让用户看到 `No module named uvicorn`。
     """
     info = pack_info()
+    if info.get("invalid"):
+        return "安装包清单格式错误，请重新解压到新目录，并保留原有数据。"
     if not info:
         log("没有 PACK_INFO.json（调试树或旧包），跳过分片完整性检查")
         return ""

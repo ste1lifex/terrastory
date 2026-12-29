@@ -1,6 +1,6 @@
 {
   "name": "terrastory-desktop",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "private": true,
   "description": "泰拉故事 · 离线剧情播放器桌面版",
   "main": "main.js",

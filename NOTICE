@@ -28,7 +28,7 @@
 
 ## 剧情、素材和配音模型
 
-剧情目录、文本和多语言演出数据来自社区整理的 terra-library 与 PRTS 的剧情索引。素材下载脚本使用 PRTS 资源服务及代码中列出的上游数据源。剧情、美术、音频、索引和生成的配音在本地准备，源码和便携包只分发应用与运行所需的文件。[terra-library](https://terra-library.pages.dev/) · [素材下载脚本](pipeline/fetch_assets.py)
+剧情目录、文本和多语言演出数据来自社区整理的 terra-library 与 PRTS 的剧情索引。素材下载脚本使用 PRTS 资源服务及代码中列出的上游数据源。中文备用目录与剧本从 [ArknightsAssets](https://github.com/ArknightsAssets/ArknightsGamedata) 和 [Kengxxiao](https://github.com/Kengxxiao/ArknightsGameData) 的公开数据表按需读取。便携版含用于浏览的目录标题、编号和路径，章节正文、美术、音频与配音在本机按需准备。[terra-library](https://terra-library.pages.dev/) · [素材下载脚本](pipeline/fetch_assets.py)
 
 《明日方舟》的剧情、角色、立绘、背景、CG、音乐和语音等游戏内容的权利归上海鹰角网络科技有限公司及相关权利人。README 中的界面截图仅用于展示软件功能，其中的游戏画面仍归原权利人所有。[截图目录](docs/preview/)
 

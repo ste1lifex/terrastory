@@ -2,6 +2,7 @@
  * B. 前端页面测试（真浏览器 + CDP）。
  *
  *    node tests/test_ui.mjs --base-url http://127.0.0.1:PORT [--artifacts DIR] [--keep]
+ *    复用后端时，将 TS_PINYIN_INDEX 指向该后端的 pinyin_index.json.gz 可启用拼音校验。
  *
  * 覆盖 5 个页面：index.html#/、#/read/<id>、#/play、gen.html、search.html。
  * 判定标准：页面真的渲染出内容、关键交互能做、Runtime 层零 console error /
@@ -14,7 +15,8 @@
  * 最后打印一行 `##TS_UI_RESULT##{json}` 给 run_all.py 汇总。
  * 临时 Chrome 用户目录默认删除；`--keep` 时保留。
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -212,18 +214,21 @@ async function buildContext() {
   // 正文页：挑第一个有足够正文的已镜像章节
   CTX.read = null;
   for (const e of CTX.entries.filter((x) => x.hasScene).slice(0, 10)) {
-    const sc = await fetchJson(`${BASE}/api/scene/${enc(e.id)}`);
+    const sc = await fetchJson(`${BASE}/api/scene/${enc(e.id)}?preview=true`);
     const counts = lineCounts(sc.lines || []);
+    if (counts.text && !CTX.read) CTX.read = { entry: e, scene: sc, counts };
     if (counts.text > 10) { CTX.read = { entry: e, scene: sc, counts }; break; }
   }
-  if (!CTX.read) throw new Error('目录里找不到「正文行数 > 10」的章节');
+  if (!CTX.read) throw new Error('目录里找不到有正文的章节');
 
   CTX.readCast = await postJson(`${BASE}/api/cast/${enc(CTX.read.entry.id)}`, {});
 
   // 演出宿主页：既要 hasMedia（列表里有），又要能拿到剧本文本（host 会读 story/<asset>.txt）
   CTX.stage = null;
   for (const e of CTX.entries.filter((x) => x.hasMedia && x.hasScene).slice(0, 150)) {
-    const sc = await fetchJson(`${BASE}/api/scene/${enc(e.id)}`);
+    // 与 sim/host.html 保持一致。预览接口会合并演出指令，
+    // 指令的 source.asset 可能只有章节编号，不是 story/ 下的剧本路径。
+    const sc = await fetchJson(`${BASE}/data/library/scene/${enc(e.id)}.json`);
     const asset = firstStoryAsset(sc.lines);
     if (!asset) continue;
     const storyUrl = `${BASE}/data/story/${asset.split('/').map(enc).join('/')}.txt`;
@@ -231,10 +236,10 @@ async function buildContext() {
     if (r.ok) { CTX.stage = { entry: e, asset, storyUrl }; break; }
   }
 
-  // 生成页：左侧树渲染的是「第一个分类」，默认展开
-  const cat0 = CTX.entries[0].category;
-  const first = CTX.entries.find((x) => x.category === cat0 && x.hasScene);
-  if (!first) throw new Error('第一个分类里没有已镜像章节');
+  // 生成页只列出有正文的分类，默认展开其中的第一个。
+  const first = CTX.entries.find((x) => x.hasScene);
+  const cat0 = first.category;
+  CTX.setup = await fetchJson(BASE + '/api/setup/status?light=1');
   CTX.gen = {
     id: first.id,
     treeCount: CTX.entries.filter((x) => x.category === cat0 && x.hasScene).length,
@@ -252,10 +257,49 @@ async function buildContext() {
     const line = (CTX.read.scene.lines || []).find((l) => (l.zh || '').trim().length >= 2);
     if (line) CTX.search.query = line.zh.trim().slice(0, 2);
   }
-  CTX.pinyin = (CTX.readCast.voiceOptions || []).some((v) => v.name === '刻俄柏');
 }
 
 // ------------------------------------------------------------------ 用例
+async function caseEmptyInstall() {
+  const setup = await fetchJson(BASE + '/api/setup/status?light=1');
+  await scenario('welcome', BASE + '/welcome.html', async (page) => {
+    await check('未下载目录 · 首屏提供目录和下载管理', async () => {
+      await page.waitFor("document.querySelector('#welcomeCatalog')?.disabled === false && document.querySelector('#welcomeBatch')");
+      assert(!await page.evalJs("document.querySelector('#welcomeCatalog').disabled"), '目录按钮不可用');
+    });
+    await check('欢迎页 · 有内置目录时无需联网即可选章', async () => {
+      const canBrowse = !!(setup.canBrowse || setup.catalog?.snapshotCount);
+      const visible = await page.evalJs("!!document.querySelector('#welcomeBrowse')?.getClientRects().length");
+      assert(visible === canBrowse, '离线入口与内置目录状态不一致');
+      if (canBrowse) {
+        assert(await page.evalJs("document.querySelector('#welcomeBrowse').classList.contains('is-accent')"), '离线入口不是主按钮');
+        assert(await page.evalJs("document.querySelector('#welcomeInfo').innerText.includes('条')"), '未展示目录条目数');
+      }
+    });
+  }, { needsBoot: false });
+  await scenario('empty-setup', BASE + '/setup.html', async (page) => {
+    await check('下载管理 · 表情按需启用且可在切换方案时收起', async () => {
+      await page.waitFor("!document.querySelector('#setupSub').textContent.includes('正在检查') && document.querySelector('input[value=core]')");
+      await page.evalJs("document.querySelector('input[value=core]').click()");
+      await page.waitFor("!document.querySelector('#portraitPlan').hidden");
+      assert(!await page.evalJs("document.querySelector('#withExpressions').checked"), '意外勾选了全部表情');
+      await page.evalJs("document.querySelector('input[value=dub]').click()");
+      await page.waitFor("document.querySelector('#portraitPlan').hidden && !document.querySelector('#dubKit').hidden");
+    });
+    await check('下载管理 · 目录更新独立于全库和配音计划', async () => {
+      await page.waitFor("document.querySelector('#btnCatalog')?.getClientRects().length && !document.querySelector('#btnCatalog').disabled");
+      assert(await page.evalJs("document.querySelector('#btnCatalog').innerText === '仅更新目录'"), '更新按钮文字有误');
+      assert(await page.evalJs("!!document.querySelector('#catalogAuto')?.getClientRects().length"), '自动检查开关不可见');
+    });
+    await check('下载管理 · 可直接导入完整的配音环境 ZIP', async () => {
+      await page.evalJs("document.querySelector('input[value=dub]').click()");
+      const engine = JSON.parse(readFileSync(join(ROOT, 'terrastory', 'engine-glm.json'), 'utf8'));
+      await page.waitFor(`document.querySelector('#dubParts').innerText.includes(${JSON.stringify('v' + engine.version)}) && !document.querySelector('#importRuntime').disabled`);
+      assert(await page.evalJs("document.querySelector('#importRuntime').getClientRects().length > 0"), '找不到导入入口');
+    });
+  }, { needsBoot: false });
+}
+
 async function caseCatalog() {
   const url = `${BASE}/index.html#/`;
   await scenario('catalog', url, async (page) => {
@@ -280,6 +324,16 @@ async function caseCatalog() {
 }
 
 async function caseRead() {
+  const missing = CTX.entries.find((e) => !e.hasScene);
+  if (missing) await scenario('pending-read', BASE + '/index.html#/read/' + enc(missing.id), async (page) => {
+    await check('未下载章节 · 提供按章下载入口，不自动下载', async () => {
+      const selector = '.reader-inner .cat-empty button';
+      await page.waitCount(selector, 1, { timeout: 20 });
+      assert((await page.text(selector)).includes('下载本章'), '没有下载本章按钮');
+      assert(await page.count('.line-text') === 0, '未下载章节不应显示正文');
+      assert(!page.requests.some((r) => r.url.includes('/api/setup/start')), '自动启动了下载');
+    });
+  });
   const url = `${BASE}/index.html#/read/${enc(CTX.read.entry.id)}`;
   await scenario('read', url, async (page) => {
     await check('文本页 · 正文段落数与接口一致', async () => {
@@ -301,7 +355,140 @@ async function caseRead() {
       assert(!/<color=/i.test(text), `渲染文本里残留 <color=：${text.slice(0, 300)}`);
       assert(!/<p=\d+/i.test(text), `渲染文本里残留 <p=N>：${text.slice(0, 300)}`);
     });
+    await check('文本页 · 回看时保留进度，确认后从本句继续', async () => {
+      const before = await page.evalJs("localStorage.getItem('ts.progress')");
+      const line = Math.min(3, CTX.read.counts.total - 1);
+      await page.evalJs(`location.hash += '?line=${line}&review=1'`);
+      await page.waitCount('.reader-review button', 1, { timeout: 20 });
+      assert(await page.evalJs(`document.querySelector('.line.is-active').dataset.i === '${line}'`), '回看未定位指定行');
+      assert(await page.evalJs("localStorage.getItem('ts.progress')") === before, '临时回看覆盖了续读位置');
+      await page.evalJs("document.querySelector('.reader-review button').click()");
+      const after = JSON.parse(await page.evalJs("localStorage.getItem('ts.progress')"));
+      assert(after.scenes[CTX.read.entry.id].line === line, '未保存新的续读位置');
+      assert(await page.count('.reader-review') === 0, '仍处于回看状态');
+    });
   });
+}
+
+async function caseIntegratedStrategy() {
+  const chapters = CTX.entries.filter((e) => e.category === '集成战略' && e.hasScene);
+  if (!chapters.length) return; // 兼容尚未同步新目录的机器
+  const story = chapters.find((e) => e.id.endsWith('_encounters_scene_1_enter'));
+  if (story) {
+    await scenario('encounters', BASE + '/index.html#/read/' + enc(story.id), async (page) => {
+      await check('集成战略 · 不期而遇有插图，选项能跳到目标段落', async () => {
+        assert(!story.hasMedia, '静态插画不应进入演出列表');
+        await page.waitFor('document.querySelector(".reader-art")?.naturalWidth > 0',
+          { timeout: 25, label: '本地插画' });
+        await page.waitCount('.choice-opt', 1, { timeout: 20 });
+        const result = await page.evalJs(`(() => {
+          const first = document.querySelector('.choice-opt');
+          first.click();
+          const active = document.querySelector('.line.is-active');
+          return !!active && !active.classList.contains('choice') && Number(active.dataset.i) > 0;
+        })()`);
+        assert(result, '选项未定位到后续文本');
+      });
+    });
+  }
+  const opening = chapters.find((e) => e.tag === '开场剧情' && e.hasMedia);
+  if (opening) {
+    await scenario('rogue-opening', BASE + '/sim/host.html?scene=' + enc(opening.id), async (page) => {
+      await check('集成战略 · 开场剧情能加载模拟器', async () => {
+        await page.waitFor('window.system && document.querySelector("#sim_stage") && !document.querySelector("#ts_boot")',
+          { timeout: 60, label: '集成战略模拟器' });
+      });
+    }, { needsBoot: false });
+  }
+}
+
+async function caseMigratedAudio() {
+  const entry = CTX.entries.find((e) => e.hasAudio && e.groupId === 'act56side' && e.source !== 'prts');
+  if (!entry) return;
+  await scenario('migrated-audio', BASE + '/index.html#/read/' + enc(entry.id), async (page) => {
+    await check('正式章节 · 复用配音可定位、加载', async () => {
+      const items = (await fetchJson(BASE + '/api/audio/' + enc(entry.id) + '/index.json')).items;
+      const count = await page.waitCount('.line-audio', 1, { timeout: 30 });
+      assert(count === items.length, '阅读器找不到部分已配音台词');
+      await page.evalJs("document.querySelector('.line-audio').click()");
+      await page.waitFor("performance.getEntriesByType('resource').some(r => r.name.includes('.wav'))",
+        { timeout: 15, label: '台词 WAV' });
+    });
+  });
+  await scenario('migrated-voice', BASE + '/sim/host.html?scene=' + enc(entry.id), async (page) => {
+    await check('正式章节 · 模拟器读取本地剧本和配音索引', async () => {
+      await page.waitFor('window.system && !document.querySelector("#ts_boot") && window.__SIM_VOICE__?.state.ready',
+        { timeout: 60, label: '正式版演出与配音' });
+      const state = await page.evalJs('({ id: window.__SIM_VOICE__.state.sceneId, n: window.__SIM_VOICE__.state.items.length })');
+      assert(state.id === entry.id && state.n > 0, '模拟器配音索引不匹配');
+      assert(!page.requests.some((r) => r.url.includes('/data/prts/')), '仍读到了抢先版章节');
+    });
+  }, { needsBoot: false });
+  const short = CTX.entries.find((e) => e.hasAudio && e.id.endsWith('act56side_01_end'));
+  if (!short) return;
+  await scenario('single-voice', BASE + '/sim/host.html?final=1&scene=' + enc(short.id), async (page) => {
+    await check('演出 · CG 分层贴图、坐标和定向清除', async () => {
+      await page.waitFor('window.__SIM_VOICE__?.state.ready && window.system && !document.querySelector("#ts_boot")',
+        { timeout: 60, label: 'CG 加载' });
+      const result = await page.evalJs(`(async () => {
+        const layers = () => [...document.querySelectorAll('#sys_item [data-ts-cg]')];
+        window.txt_analyze('[cgitem(image="cgitem_80_i15_2", style="cg",layer = 1)]');
+        window.txt_analyze('[cgitem(image="cgitem_80_i15_1", id="b", layer=2, pfrom="365.3,-164.2",rfrom=-47.3)]');
+        const pair = layers();
+        await Promise.all(pair.map(el => el.querySelector('img').decode()));
+        window.txt_analyze('[hidecgitem(image="cgitem_80_i15_2")]');
+        const left = layers();
+        window.txt_analyze('[hidecgitem]');
+        return [pair.length, left.length, left[0]?.style.zIndex, left[0]?.style.translate,
+          left[0]?.style.rotate, layers().length];
+      })()`);
+      assert(result[0] === 2 && result[1] === 1 && result[2] === '2' && result[3].includes('273.975')
+        && result[4] === '47.3deg' && result[5] === 0, 'CG 解析异常 ' + JSON.stringify(result));
+    });
+    await check('演出 · 单字按说话人精确匹配，打字机首字和纯标点不读', async () => {
+      await page.waitFor('window.__SIM_VOICE__?.state.ready && window.system && !document.querySelector("#ts_boot")',
+        { timeout: 60, label: '配音加载' });
+      const result = await page.evalJs(`(async () => {
+        const st = window.__SIM_VOICE__.state;
+        const d = document.getElementById('dialog_output');
+        const name = document.getElementById('dialog_name');
+        async function show(full, partial, who) {
+          name.textContent = who;
+          window.system.txt.now = full;
+          d.textContent = partial;
+          await new Promise(r => setTimeout(r, 620));
+        }
+        const baseline = st.stats.hits;
+        await show('嗯，你好。', '嗯', '梅维');
+        await show('……', '……', '梅维');
+        await show('嗯？', '嗯？', '另一个人');
+        const wrong = st.stats.hits - baseline;
+        await show('……', '……', '');
+        await show('嗯？', '嗯？', '梅维');
+        const first = st.cur;
+        await show('嗯？', '嗯？', '梅维');
+        const once = st.stats.hits - baseline;
+        window.system.txt.index++;
+        await show('嗯？', '嗯？', '梅维');
+        const twice = st.stats.hits - baseline;
+        const span = document.createElement('span');
+        document.getElementById('sys_subtitle').appendChild(span);
+        const screen = st.items.filter(it => it._screen === 'screen').slice(0, 2);
+        window.system.txt.dynamic = span;
+        let joined = '';
+        for (const line of screen) {
+          joined += line.text;
+          window.system.txt.now = joined;
+          span.textContent = joined;
+          await new Promise(r => setTimeout(r, 150));
+        }
+        return {wrong, once, twice, screens: st.stats.hits - baseline - twice,
+          text: first?.text, speaker: first?.speaker};
+      })()`);
+      assert(result.wrong === 0 && result.once === 1 && result.twice === 2 && result.screens === 2 && result.speaker === '梅维' && result.text === '嗯？',
+        '单字匹配异常 ' + JSON.stringify(result));
+    });
+  }, { needsBoot: false });
 }
 
 async function casePlay() {
@@ -309,6 +496,11 @@ async function casePlay() {
   await scenario('play', url, async (page) => {
     const expected = CTX.entries.filter((e) => e.hasMedia).length;
     await check('演出页 · 列表数量与 /api/boot 一致', async () => {
+      if (!expected) {
+        await page.waitCount('.cat-empty a[href="setup.html?plan=core"]', 1, { timeout: 20 });
+        assert(await page.count('.pl-row') === 0, '无演出素材时列表应为空');
+        return 0;
+      }
       const n = await page.waitCount('.pl-row', 1, { timeout: 60 });
       assert(n === expected, `.pl-row 有 ${n} 个，/api/boot 有 ${expected} 个 hasMedia 章节`);
       return n;
@@ -396,6 +588,14 @@ async function caseGen() {
       assert(title.length > 0, '.panel-title 是空的');
       return n;
     });
+    await check('生成页 · 按本机组件状态显示安装或生成入口', async () => {
+      const ready = CTX.setup.dubReady;
+      const setup = await page.evalJs("({hidden:document.querySelector('#dubSetup').hidden, href:document.querySelector('#dubSetup').getAttribute('href')})");
+      assert(setup.hidden === ready, '安装入口与配音准备状态不一致');
+      if (!ready) assert(setup.href === 'setup.html?plan=dub#/gen/' + enc(CTX.gen.id), '安装入口未保留选中的章节');
+      const action = await page.text('#genBtn');
+      assert(action === (ready ? '开始生成' : '安装配音组件'), '生成按钮状态错误：' + action);
+    });
     await check('生成页 · 关键控件存在', async () => {
       for (const sel of ['#genBtn', '#cancelBtn', '#delAudio']) {
         const n = await page.count(sel);
@@ -444,6 +644,27 @@ async function caseGen() {
   });
 }
 
+// 与 test_api.py 的 pinyin_sample 同口径。只读被测库，不根据搜索结果跳过。
+async function pinyinSample() {
+  const path = process.env.TS_PINYIN_INDEX;
+  if (!path) skip('复用后端时请用 TS_PINYIN_INDEX 指定对应的拼音索引');
+  const deadline = Date.now() + 15000;
+  while (!existsSync(path) && Date.now() < deadline) await sleep(250);
+  const rows = JSON.parse(gunzipSync(readFileSync(path)).toString('utf8'));
+  if (rows.some((r) => r.text === '刻俄柏')) return ['克恩伯', '刻俄柏'];
+  const keys = new Map();
+  for (const { py, ini } of rows) {
+    for (const key of [py, ini]) keys.set(key, (keys.get(key) || 0) + 1);
+  }
+  for (const { text, py, ini } of rows) {
+    if (!/^[\u3400-\u9fff]+$/.test(text)) continue;
+    for (const key of [py, ini]) {
+      if (/^[a-z]{3,24}$/.test(key) && keys.get(key) === 1) return [key, text];
+    }
+  }
+  skip('拼音索引中没有可唯一匹配的中文词条');
+}
+
 async function caseSearch() {
   const url = `${BASE}/search.html`;
   await scenario('search', url, async (page) => {
@@ -454,7 +675,7 @@ async function caseSearch() {
     await check(`搜索页 · 输入「${CTX.search.query}」有结果`, async () => {
       await page.waitFor("!!document.querySelector('#q')", { timeout: 60, label: '#q' });
       await page.waitFor(
-        "!!window.__tsSearch && !(document.querySelector('#filterNote')||{}).textContent.includes('索引载入中')",
+        "!!window.__tsSearch && !!document.querySelector('#results .search-empty')",
         { timeout: 60, label: 'search 页初始化' },
       );
       await page.type('#q', CTX.search.query);
@@ -465,21 +686,22 @@ async function caseSearch() {
       const n = await page.count('.result');
       const text = await page.allText('#results');
       assert(n > 0, `.result 只有 ${n} 个`);
+      assert(await page.evalJs("document.querySelector('.result').hash.includes('review=1')"), '搜索应打开临时回看');
       assert(text.includes(CTX.search.query), `结果里没有「${CTX.search.query}」：${text.slice(0, 300)}`);
       return n;
     });
-    await check('搜索页 · 输入「克恩伯」出现「你说的可能是 … 刻俄柏」', async () => {
-      if (!CTX.pinyin) skip('voiceOptions 里没有「刻俄柏」，跳过拼音 UX 用例');
-      await page.evalJs(`(() => { const e = document.querySelector('#q'); e.focus(); e.select(); })()`);
-      await page.send('Input.insertText', { text: '克恩伯' });
+    await check('搜索页 · 拼音兜底首条建议与索引一致', async () => {
+      const [query, expected] = await pinyinSample();
+      log(`[ui] 拼音：${query} → ${expected}`);
+      await page.type('#q', query);
       await page.waitFor(
-        `(() => { const e = document.querySelector('.pn-suggest'); return !!(e && e.textContent.includes('克恩伯') && e.textContent.includes('刻俄柏')); })()`,
-        { timeout: 30, label: '.pn-suggest 含克恩伯/刻俄柏' },
+        `document.querySelector('.pn-suggest .pn-from')?.textContent.includes(${JSON.stringify(query)})`,
+        { timeout: 30, label: `「${query}」的拼音建议` },
       );
       const text = await page.allText('.pn-suggest');
       assert(text.includes('你说的可能是'), `建议块文本不对：${text.slice(0, 300)}`);
-      const first = await page.text('.pn-item');
-      assert(first.includes('刻俄柏'), `首条建议不是刻俄柏：${first}`);
+      const first = await page.text('.pn-item .pn-name');
+      assert(first === expected, `「${query}」首条建议应为「${expected}」，实际为「${first}」`);
     });
   });
 }
@@ -511,16 +733,21 @@ let profileDir = '';
 try {
   currentBrowser = await launchBrowser({ chrome, keepProfile: KEEP });
   profileDir = currentBrowser.profile;
+  if (args.empty) {
+    await caseEmptyInstall();
+  } else {
   await buildContext();
   log(`[ui] 正文章 = ${CTX.read.entry.id}（${CTX.read.counts.text} 段正文 / ${CTX.read.counts.total} 行）`);
   log(`[ui] 演出章 = ${CTX.stage ? CTX.stage.entry.id : '(未找到可联调的章节)'}`);
   log(`[ui] 生成章 = ${CTX.gen.id}（${CTX.gen.treeCount} 章 / ${(CTX.gen.cast.speakers || []).length} 说话人）`);
-  log(`[ui] 搜索词 = ${CTX.search.query || '(无)'}；拼音刻俄柏 = ${CTX.pinyin}`);
+  log(`[ui] 搜索词 = ${CTX.search.query || '(无)'}`);
 
   // 顺序跑：并发开多个 tab 时后台 tab 的输入/悬停偶发不稳，闸门要确定性
   const runners = {
     catalog: caseCatalog,
     read: caseRead,
+    roguelike: caseIntegratedStrategy,
+    migratedAudio: caseMigratedAudio,
     play: casePlay,
     gen: caseGen,
     search: caseSearch,
@@ -529,6 +756,7 @@ try {
   for (const [name, run] of Object.entries(runners)) {
     if (only && !only.includes(name)) continue;
     await run();
+  }
   }
 } catch (e) {
   hardFailure = (e && e.stack) || String(e);

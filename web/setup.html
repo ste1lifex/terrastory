@@ -5,22 +5,118 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta http-equiv="X-UA-Compatible" content="IE=edge" />
 <link rel="icon" type="image/svg+xml" href="terrastory-icon.svg" />
-<title>泰拉故事 · 准备</title>
+<title>泰拉故事 · 下载管理</title>
 <link rel="stylesheet" href="style.css" />
 <link rel="stylesheet" href="pages.css" />
 </head>
 <body class="setup-page">
   <div id="ambient" aria-hidden="true"></div>
 
+  <header id="nav" class="nav is-stuck" hidden>
+    <a class="brand" href="index.html">
+      <span class="brand-mark">泰拉故事</span>
+      <span class="brand-sub">TERRA&nbsp;STORY</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="index.html">目录</a>
+      <a href="index.html#/read">文本</a>
+      <a href="index.html#/play">演出</a>
+      <a href="gen.html" data-page="gen">生成</a>
+      <a href="search.html" data-page="search">搜索</a>
+      <a href="setup.html" id="navSetup" class="is-active" aria-current="page" data-page="setup">下载管理</a>
+    </nav>
+    <div class="nav-side">
+      <span id="navStat" class="nav-stat"></span>
+      <span class="nav-dot" aria-hidden="true"></span>
+    </div>
+  </header>
+
   <main class="setup-shell">
     <header class="setup-head">
-      <div class="setup-eyebrow">TERRA&nbsp;STORY&nbsp;·&nbsp;SETUP</div>
-      <h1 class="setup-title">泰拉故事 · 准备</h1>
-      <p class="setup-sub" id="setupSub">正在检查本地文件…</p>
-      <div class="setup-disk" id="setupDisk"></div>
+      <div class="setup-eyebrow">泰拉故事 <span>TERRA&nbsp;STORY</span></div>
+      <h1 class="setup-title" id="setupTitle">下载管理</h1>
+      <p class="setup-sub" id="setupSub" role="status">正在检查本地文件…</p>
     </header>
 
-    <section class="setup-list" id="setupList" aria-live="polite"></section>
+    <div class="catalog-tools">
+      <button id="btnCatalog" class="setup-btn" type="button" disabled>仅更新目录</button>
+      <span id="catalogLocal"></span>
+      <label><input type="checkbox" id="catalogAuto" /> 自动检查目录更新</label>
+    </div>
+    <p class="setup-note" id="catalogResult" role="status" hidden></p>
+
+    <fieldset id="setupPlans" class="setup-plans" disabled>
+      <legend>选择要保存在本机的内容</legend>
+      <label>
+        <input type="radio" name="plan" value="reading" checked />
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 8Q10 4 3 6V25Q10 23 16 27Q22 23 29 25V6Q22 4 16 8V27"/></svg>
+        <strong>全库正文</strong>
+        <span>多语正文、双语对照与台词搜索。下载后可离线阅读。</span>
+        <b data-size="reading"></b>
+      </label>
+      <label>
+        <input type="radio" name="plan" value="core" />
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 5H29V24H3ZM10 28H22M13 10L21 14.5L13 19Z"/></svg>
+        <strong>阅读与演出</strong>
+        <span>另含立绘、背景、剧情插画、音乐和音效。观看演出无需安装配音组件。</span>
+        <b data-size="core"></b>
+      </label>
+      <label>
+        <input type="radio" name="plan" value="dub" />
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 14V18M8 9V23M13 3V29M19 8V24M24 11V21M29 14V18"/></svg>
+        <strong>本地 AI 配音</strong>
+        <span>为已下载的章节生成配音。需 NVIDIA 显卡，可单独安装。</span>
+        <b data-size="dub"></b>
+      </label>
+    </fieldset>
+
+    <section class="portrait-plan" id="portraitPlan" hidden aria-label="立绘与表情">
+      <div>
+        <label><input id="withExpressions" type="checkbox" /> 同时下载全部表情</label>
+        <p>全库立绘可选配全部表情，体积另计。单独下载章节时会自动补齐本章用到的表情。</p>
+      </div>
+      <div class="portrait-check">
+        <button type="button" class="setup-btn" id="checkPortraits">检查立绘与表情</button>
+        <output id="portraitStatus" aria-live="polite"></output>
+      </div>
+    </section>
+
+    <section class="dub-kit" id="dubKit" hidden aria-label="配音组件">
+      <div class="dub-head"><strong id="engineName">本地配音</strong><span id="dubSummary"></span></div>
+      <div id="dubParts"></div>
+      <div class="dub-bottom">
+        <span id="dubDisk"></span>
+        <div class="dub-tools">
+          <button type="button" id="quarkRuntime" hidden>夸克网盘下载 ↗</button>
+          <button type="button" id="importRuntime" title="选择网盘下载的完整环境包，无需解压">导入环境 ZIP</button>
+          <input type="file" id="runtimeFile" accept=".zip" hidden />
+          <button type="button" id="removeRuntime" hidden>卸载运行环境</button>
+        </div>
+      </div>
+    </section>
+    <section class="setup-live" id="setupLive" hidden>
+      <div><strong id="liveTitle"></strong><span id="livePct"></span></div>
+      <div class="setup-bar"><i id="liveBar"></i></div>
+      <div id="liveStats"></div>
+    </section>
+    <section class="setup-foot">
+      <a id="welcomeBack" class="setup-return" href="welcome.html" hidden>‹ 返回选章入口</a>
+      <div class="setup-err" id="setupErr" role="alert" hidden></div>
+      <div class="setup-actions">
+        <button type="button" class="setup-btn is-accent" id="btnEnter" hidden>进入剧情库</button>
+        <button type="button" class="setup-btn is-accent" id="btnAll" disabled>正在检查…</button>
+        <a class="setup-btn is-accent" href="gen.html" id="goGen" hidden>前往生成</a>
+        <button type="button" class="setup-btn" id="btnCheck" hidden>检查更新</button>
+        <button type="button" class="setup-btn" id="btnCancel" hidden>停止下载</button>
+        <span class="setup-disk" id="setupDisk"></span>
+      </div>
+      <div class="setup-note" id="setupNote">下载中断后可以继续，已完成的文件会保留。</div>
+    </section>
+
+    <details id="setupFiles">
+      <summary>本地文件与修复</summary>
+      <section class="setup-list" id="setupList"></section>
+    </details>
 
     <section class="setup-log" id="setupLog">
       <button type="button" class="setup-log-toggle" id="logToggle" aria-expanded="false">
@@ -31,19 +127,10 @@
       <pre class="setup-log-body" id="logBody" hidden></pre>
     </section>
 
-    <footer class="setup-foot">
-      <div class="setup-err" id="setupErr" hidden></div>
-      <div class="setup-actions">
-        <button type="button" class="setup-btn is-primary" id="btnAll">全部开始</button>
-        <button type="button" class="setup-btn" id="btnCheck" hidden>检查更新 / 修复素材</button>
-        <button type="button" class="setup-btn" id="btnCancel" hidden>取消</button>
-        <button type="button" class="setup-btn" id="btnEnter" hidden>进入</button>
-        <button type="button" class="setup-btn setup-btn-link" id="btnReadonly" hidden>先进入（配音暂不可用）</button>
-      </div>
-      <div class="setup-note" id="setupNote">素材、索引、配音模型都就绪后点「进入」；之后在应用里也能从导航的「准备」回到这里检查更新。</div>
-    </footer>
   </main>
 
+  <script src="navigation.js"></script>
+  <script src="catalog-update.js"></script>
   <script src="setup.js"></script>
 </body>
 </html>

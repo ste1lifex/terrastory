@@ -2,10 +2,11 @@
 /* ============================================================
    泰拉故事 · 全站搜索页（web/search.html）
    ------------------------------------------------------------
-   数据：GET /api/search?q=&category=&lang=&dubbed=&limit=&per_chapter=
+   数据：/api/catalog 提供未下载的章节标题，只有本地有正文时才请求
+        GET /api/search?q=&category=&lang=&dubbed=&limit=&per_chapter=
         索引由 pipeline/build_search_index.py 生成（data/search_index.json.gz），
         app.py 首次搜索时加载，查询走内存倒排，不扫盘。
-   结果：章节名 / 说话人 / 台词片段（命中高亮）/ 跳转 #/read/<id>?line=N
+   结果：章节名 / 说话人 / 台词片段（命中高亮）/ 跳转回看，不替换续读位置
    ============================================================ */
 (function () {
   const $ = (sel, root) => (root || document).querySelector(sel);
@@ -65,6 +66,8 @@
     ctrl: null,
     status: null,
     categories: [],
+    pendingChapters: [],
+    catalogOnly: false,
   };
 
   let toastTimer = null;
@@ -155,6 +158,11 @@
 
   /* ---------------------------------------------------------- 状态 */
   function idleHtml() {
+    if (S.catalogOnly) {
+      return `<div class="search-empty"><span class="big">想找哪一章？</span>
+        输入故事名、章节名或关卡编号，例如「孤星」或「CW-ST-1」。<br/>
+        打开结果后可以选择下载这一章，下载后就能搜索台词。</div>`;
+    }
     return `<div class="search-empty"><span class="big">SEARCH</span>
       输入关键词即可检索 <b>${fmt(
         (S.status && (S.status.docs || (S.status.info && S.status.info.stats.docs))) || 0
@@ -206,7 +214,10 @@
     const st = S.status || {};
     const note = $('#filterNote');
     const nav = $('#navStat');
-    if (st.building) {
+    if (S.catalogOnly) {
+      note.innerHTML = `目录共 <b>${fmt(S.pendingChapters.length)}</b> 章<br/>下载正文后可搜索台词。`;
+      nav.textContent = '本地目录';
+    } else if (st.building) {
       if (note) note.innerHTML = `索引构建中 <b>${fmt(Number(st.percent) || 0)}%</b><br/>`
         + `${esc(st.progress || '')}<br/>建完自动刷新，无需操作。`;
       if (nav) nav.textContent = `SEARCH · BUILDING ${Number(st.percent) || 0}%`;
@@ -369,7 +380,7 @@
         const text = btn.dataset.text || '';
         const cid = btn.dataset.cid || '';
         if (kind === 'chapter' && cid) {
-          location.href = `index.html#/read/${encodeURIComponent(cid)}`;
+          location.href = `index.html#/read/${encodeURIComponent(cid)}?review=1`;
           return;
         }
         if (!text) return;
@@ -384,15 +395,19 @@
   }
 
   function resultHtml(r, q) {
-    const href = `index.html#/read/${encodeURIComponent(r.chapterId)}?line=${r.line}`;
+    const href = `index.html#/read/${encodeURIComponent(r.chapterId)}?line=${r.line}&review=1`;
     const badges = [];
     if (r.kind === 'title') badges.push('<span class="result-badge is-title">标题命中</span>');
-    if (r.dubbed) badges.push('<span class="result-badge is-dub">已配音</span>');
+    if (r.dubbed) {
+      const a = r.audioStatus;
+      const text = a?.total ? (a.count === a.total ? '全章已配齐' : '本章部分配音') : '本章有配音';
+      badges.push('<span class="result-badge is-dub">' + text + '</span>');
+    }
     if (r.fuzzy) badges.push('<span class="result-badge">宽松</span>');
     const spk = r.kind === 'title' ? '标题' : (r.speaker || '旁白');
     const spkHtml = r.speakerHit ? highlight(spk, q, false) : esc(spk);
     const cat = [r.category, r.chapter, r.tag].filter(Boolean).map(esc).join(' · ');
-    return `<a class="result" href="${esc(href)}">
+    return `<a class="result" href="${esc(href)}" title="临时回看，不更新阅读进度">
       <div class="result-top">
         <span class="result-title">${highlight(r.title, q, !!r.fuzzy)}</span>
         <span class="result-cat">${cat}</span>
@@ -403,28 +418,56 @@
         <span class="result-text">${highlight(r.snippet, q, !!r.fuzzy)}</span>
       </div>
       <div class="result-foot">
-        <span>${esc(r.chapterId)} · 第 ${fmt(r.line)} 句</span>
-        <span class="hash">#/read/${esc(r.chapterId)}?line=${r.line}</span>
+        <span>${r.kind === 'title' ? '章节' : `第 ${fmt(Number(r.line) + 1)} 句`}</span>
         ${r.occ ? `<span>命中 ${r.occ} 次</span>` : ''}
-        <span>score ${r.score}</span>
+
       </div>
     </a>`;
   }
 
+  // 已下载的标题由正文索引返回。其余章节直接查目录，打开结果不触发下载。
+  function catalogMatches(q) {
+    if (S.dubbed) return [];
+    const key = q.toLowerCase();
+    const matches = S.pendingChapters.filter(ch =>
+      (!S.category || S.category === ch.category) && (!S.lang || ch.langs.includes(S.lang))
+      && ch.key.includes(key));
+    // CW-ST-1 应排在 CW-ST-10 之前，同级沿用目录顺序。
+    const exact = ch => ch.tag.split('·', 1)[0].trim().toLowerCase() === key;
+    return matches.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+  }
+
+  function catalogHtml(matches, q) {
+    if (!matches.length) return '';
+    const rows = matches.slice(0, 80);
+    const more = matches.length > rows.length ? ` · 显示前 ${rows.length} 章，可缩小搜索范围` : '';
+    return `<div class="res-head"><span class="n">目录匹配 <b>${fmt(matches.length)}</b> 章${more}</span></div>`
+      + rows.map(ch => `<a class="result" href="index.html#/read/${encodeURIComponent(ch.id)}">
+        <div class="result-top">
+          <span class="result-title">${highlight(ch.title, q)}</span>
+          <span class="result-cat">${[ch.category, ch.group, ch.tag].filter(Boolean).map(t => highlight(t, q)).join(' · ')}</span>
+          <span class="result-badge">正文未下载</span>
+        </div>
+      </a>`).join('');
+  }
+
   function renderResults(d, q) {
     const box = $('#results');
-    const sug = suggestHtml(d, q);
-    const head = `<div class="res-head">
+    const matches = catalogMatches(q);
+    const sug = d ? suggestHtml(d, q) : '';
+    const head = d?.results.length ? `<div class="res-head">
       <span class="n"><b>${fmt(d.matched)}</b> 处命中 · 显示 ${fmt(d.results.length)} 条</span>
       <span class="t">${d.fuzzy ? '精确匹配无结果 → 已按字序宽松匹配' : '按命中密度排序'} · ${d.tookMs} ms</span>
-    </div>`;
-    if (!d.results.length) {
-      box.innerHTML = sug + head + `<div class="search-empty"><span class="big">NO MATCH</span>
-        没有匹配「${esc(q)}」的台词。<br/>试试更短的关键词，或去掉分类 / 语言筛选。</div>`;
-      bindSuggest(box);
-      return;
-    }
-    box.innerHTML = sug + head + d.results.map((r) => resultHtml(r, q)).join('');
+    </div>` : '';
+    const local = d ? d.results.map(r => resultHtml(r, q)).join('') : '';
+    const empty = `<div class="search-empty"><span class="big">未找到匹配结果</span>
+      没有找到「${esc(q)}」。试试更短的关键词，或取消筛选。<br/>台词搜索仅覆盖已下载的正文。</div>`;
+    box.innerHTML = sug + (local || matches.length ? head + local + catalogHtml(matches, q) : empty);
+    const counts = [];
+    if (d && (local || !matches.length)) counts.push(`本地 ${fmt(d.matched)} 处`);
+    if (matches.length || !d) counts.push(`目录 ${fmt(matches.length)} 章`);
+    else counts.push(`${d.tookMs}ms`);
+    $('#qstat').textContent = counts.join(' · ');
     bindSuggest(box);
     box.scrollTop = 0;
   }
@@ -433,12 +476,18 @@
   async function runSearch() {
     const q = S.q.trim();
     writeHash();
+    if (!S.catalogOnly && !S.status) return;  // 启动完成时使用最新输入
+    if (S.ctrl) S.ctrl.abort();
+    if (S.status?.building) return;  // 轮询结束后自动刷新
     if (!q) {
       $('#qstat').textContent = '';
       $('#results').innerHTML = idleHtml();
       return;
     }
-    if (S.ctrl) S.ctrl.abort();
+    if (S.catalogOnly) {
+      renderResults(null, q);
+      return;
+    }
     S.ctrl = new AbortController();
     $('#results').innerHTML = '<div class="search-loading">检索中…</div>';
     const p = new URLSearchParams({ q, limit: '60', per_chapter: '2' });
@@ -466,7 +515,6 @@
         return;
       }
       renderResults(d, q);
-      $('#qstat').textContent = `${fmt(d.matched)} 处 · ${d.tookMs}ms`;
     } catch (e) {
       if (e.name === 'AbortError') return;
       $('#qstat').textContent = '查询失败';
@@ -484,12 +532,14 @@
   /* ---------------------------------------------------------- 启动 */
   function bindEvents() {
     $('#q').addEventListener('input', (e) => {
+      if (S.ctrl) S.ctrl.abort();
       S.q = e.target.value;
+      writeHash(); // 切页比检索防抖更快时，后退也能恢复输入
       $('#qstat').textContent = S.q.trim() ? '…' : '';
       schedule();
     });
     $('#q').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { clearTimeout(S.timer); runSearch(); }
+      if (e.key === 'Enter' && !e.isComposing) { clearTimeout(S.timer); runSearch(); }
       if (e.key === 'Escape') { e.target.value = ''; S.q = ''; runSearch(); }
     });
     $('#langFilter').addEventListener('change', (e) => {
@@ -512,18 +562,40 @@
   }
 
   async function start() {
-    // 目录分类（只统计已镜像章节）
+    S.status = null;
+    S.catalogOnly = false;
+    S.categories = [];
+    S.pendingChapters = [];
     try {
-      const cat = await fetch(apiUrl('/api/catalog'), { cache: 'no-store' }).then((r) => r.json());
-      S.categories = [];
+      const r = await fetch(apiUrl('/api/catalog'), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const cat = await r.json();
+      let localCount = 0;
       for (const c of cat.categories || []) {
         let n = 0;
         for (const g of c.groups || []) {
-          for (const ch of g.chapters || []) if (ch.hasScene) n++;
+          for (const ch of g.chapters || []) {
+            if (!ch.id) continue;
+            n++;
+            if (ch.hasScene !== false) { localCount++; continue; }
+            S.pendingChapters.push({
+              id: ch.id, title: ch.title || ch.id, tag: ch.tag || '',
+              category: c.title, group: g.title, langs: ch.langs || ['zh'],
+              key: [g.title, ch.title, ch.tag].join(' ').toLowerCase(),
+            });
+          }
         }
         if (n) S.categories.push({ title: c.title, count: n });
       }
+      S.catalogOnly = localCount === 0 && S.pendingChapters.length > 0;
     } catch { /* 分类读不到不影响搜索；下面索引状态会给出结论 */ }
+    renderFilters();
+    if (S.catalogOnly) {
+      $('.search-title .sub').textContent = '故事 / 章节 / 关卡编号';
+      $('#q').placeholder = '搜索故事名、章节名或关卡编号';
+      renderStatusNote();
+      return runSearch();
+    }
 
     // 索引状态：ready / building / 构建失败 三种，都由后端报告
     let st = null;
@@ -554,19 +626,6 @@
     S.status = st;
     renderStatusNote();
 
-    renderFilters();
-    const h = readHash();
-    if (h) {
-      S.q = h.q;
-      S.category = h.cat;
-      S.lang = h.lang;
-      S.dubbed = h.dubbed;
-      $('#q').value = S.q;
-      $('#langFilter').value = S.lang;
-      $('#dubbedOnly').checked = S.dubbed;
-      renderFilters();
-    }
-
     if (st.building) {                 // 冷启动：索引自己在建 → 进度条 + 自动刷新
       showBuilding(st);
       startBuildPoll();
@@ -577,6 +636,16 @@
   }
 
   async function boot() {
+    const h = readHash();
+    if (h) {
+      S.q = h.q;
+      S.category = h.cat;
+      S.lang = h.lang;
+      S.dubbed = h.dubbed;
+      $('#q').value = S.q;
+      $('#langFilter').value = S.lang;
+      $('#dubbedOnly').checked = S.dubbed;
+    }
     bindEvents();
     const ok = await gate();
     if (!ok) return;

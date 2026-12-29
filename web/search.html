@@ -22,7 +22,8 @@
       <a href="index.html#/read">文本</a>
       <a href="index.html#/play">演出</a>
       <a href="gen.html" data-page="gen">生成</a>
-      <a href="search.html" class="is-active" data-page="search">搜索</a>
+      <a href="search.html" class="is-active" aria-current="page" data-page="search">搜索</a>
+      <a href="setup.html?from=library" id="navSetup" data-page="setup">下载管理</a>
     </nav>
     <div class="nav-side">
       <span id="navStat" class="nav-stat"></span>
@@ -38,7 +39,7 @@
       </div>
       <div class="search-box">
         <span class="sl">检索</span>
-        <input id="q" type="search" placeholder="输入关键词 / 拼音首字母（keb → 刻俄柏），立即搜索" autocomplete="off" />
+        <input id="q" type="search" placeholder="搜索故事名、章节名、关卡编号或已下载的台词" autocomplete="off" autofocus />
         <span class="sc" id="qstat"></span>
       </div>
     </div>
@@ -62,7 +63,7 @@
         <div class="filter-group">
           <label class="check"><input type="checkbox" id="dubbedOnly" /> 只看已有配音</label>
         </div>
-        <div class="filter-note" id="filterNote">索引载入中…</div>
+        <div class="filter-note" id="filterNote">正在读取目录…</div>
       </aside>
       <section class="search-results" id="results"></section>
     </div>
@@ -70,6 +71,7 @@
 
   <div id="toast" class="toast" hidden></div>
 
+  <script src="navigation.js"></script>
   <script src="search.js"></script>
 </body>
 </html>

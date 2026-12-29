@@ -67,7 +67,7 @@ try:
 except Exception:  # pragma: no cover —— 单独拷出来跑时也允许
     config = None  # type: ignore[assignment]
 
-if hasattr(sys.stdout, "reconfigure"):
+if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 

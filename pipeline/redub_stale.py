@@ -12,8 +12,8 @@ def main() -> None:
                  if p.is_dir() and p.name.startswith("ak_activities_act53side")
                  and (p / "index.json").is_file())
     env = dict(os.environ)
-    env.update(HF_MODULES_CACHE="F:/terrastory/_cache/hf_modules",
-               HF_HOME="F:/terrastory/_cache/hf", PYTHONIOENCODING="utf-8")
+    env.update(HF_MODULES_CACHE=str(ROOT / "_cache" / "hf_modules"),
+               HF_HOME=str(ROOT / "_cache" / "hf"), PYTHONIOENCODING="utf-8")
     t0 = time.time(); ok = fail = 0
     for n, sid in enumerate(ids, 1):
         log = ROOT / "logs" / f"stale_{sid.split('act53side_')[-1]}.log"

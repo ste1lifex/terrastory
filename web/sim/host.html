@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>剧情演出 · ScenarioSimulator</title>
 <link rel="stylesheet" href="arknights-scenario.css">
 <style>
@@ -187,10 +188,17 @@
     }
   };
 
-  /* 返回目录 */
+  /* 从库里进入时回退到原页面，不把刚退出的播放器再次压进历史。 */
   document.addEventListener('DOMContentLoaded', function () {
     var b = document.getElementById('ts_back');
-    if (b) b.addEventListener('click', function () {
+    if (!b) return;
+    var parent = cfg.back.split('#/')[1] || '';
+    var label = parent.startsWith('story/') ? '返回故事详情' : parent.startsWith('read') ? '返回文本' :
+      parent.startsWith('play') ? '返回演出' : '返回目录';
+    b.title = label;
+    b.textContent = '‹ ' + label;
+    b.addEventListener('click', function () {
+      if (q.get('from') === 'library' && history.length > 1) return history.back();
       var T = window.terrastory;
       if (!cfg.back) return location.reload();
       if (T && typeof T.nav === 'function') T.nav(cfg.back).catch(function () { location.href = cfg.back; });
@@ -199,9 +207,11 @@
   });
 })();
 </script>
+<script src="../navigation.js"></script>
 <script src="jquery.min.js"></script>
 <script src="krliov.toolbox.js"></script>
 <script src="preloadjs.min.js"></script>
+<script src="sim-faces.js"></script>
 <div id="ts_viewport">
 <div id="sim_stage">
 <div class="common_style" id="sys_fullscreen"><div id="sys_offset">
@@ -356,11 +366,12 @@
     charStats.remote++;
     return path;
   }
-  function csv(map) {
+  function csv(map, characters) {
     var out = [];
     for (var k in map) {
       if (!Object.prototype.hasOwnProperty.call(map, k)) continue;
-      out.push(k + ',' + rewriteChar(rewrite(map[k])));
+      var url = rewriteChar(rewrite(map[k]));
+      out.push(k + ',' + (characters ? window.TerraStoryFaces.tag(k, url) : url));
     }
     return out.join(String.fromCharCode(10));
   }
@@ -446,18 +457,17 @@
 
     /* 引擎原版实现（不放大 backing store），A/B 对比和 hq=0 时用 */
     function legacyDraw(can, url, w, h, black) {
-      var img = new Image();
-      img.src = url;
-      img.onload = function () {
+      window.TerraStoryFaces.draw(can, url, function (img, drawFace) {
         if (can.width != w || can.height != h) { can.width = w; can.height = h; }
         if (can.style.width) { can.style.width = ''; can.style.height = ''; }
         var ctx = can.getContext('2d');
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, w, h);
         if (ctx.globalCompositeOperation == 'source-atop') ctx.globalCompositeOperation = 'source-over';
-        ctx.drawImage(this, 0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        drawFace(ctx, w, h);
         blackCover(ctx, h, black);
-      };
+      });
     }
 
     /* 高清实现：backing store 抬到设备像素（不超过原图），CSS 尺寸保持逻辑尺寸 */
@@ -467,9 +477,7 @@
       if (prev && Math.abs(w - prev.w * prev.s) <= 1.5 && Math.abs(h - prev.h * prev.s) <= 1.5) {
         w = prev.w; h = prev.h;
       }
-      var img = new Image();
-      img.src = url;
-      img.onload = function () {
+      window.TerraStoryFaces.draw(can, url, function (img, drawFace) {
         var s = backingFor(w, h, img);
         logical.set(can, { w: w, h: h, s: s });
         var bw = Math.max(1, Math.round(w * s)), bh = Math.max(1, Math.round(h * s));
@@ -483,9 +491,10 @@
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, bw, bh);
+        drawFace(ctx, bw, bh);
         stats.char++;
         blackCover(ctx, bh, black);
-      };
+      });
     }
 
     try {
@@ -582,17 +591,29 @@
     }
 
 
+    // 先按原剧本行号区分全屏旁白和仅用于排版的姓名标签。
+    window.__SIM_BACK__ = pack.back;
+    var scriptRows = txt.split(/\r?\n/);
+    window.__SIM_SCREEN__ = new Map();
+    lines.forEach(function (line) {
+      if (line.type !== 'screen') return;
+      var row = scriptRows[(line.source || {}).sourceIndex] || '';
+      window.__SIM_SCREEN__.set(line.id, /\bhidelog\s*=\s*"?true/i.test(row) ? 'label' : 'screen');
+    });
     var ml = normalizeMultiline(txt);
     if (ml.converted) { console.log('[host] multiline → 独立句：' + ml.converted + ' 处'); txt = ml.txt; }
     var shake = stripEndlessShake(txt);
     if (shake.dropped) console.log('[host] 已过滤无限 [CameraShake]', shake.dropped, '处（?shake=1 可恢复）');
     setPre('txt', shake.txt);
     setPre('link', pack.link);
-    setPre('char', csv(pack.char));
+    window.TerraStoryFaces.index(pack.link, cfg.assetBase);
+    setPre('char', csv(pack.char, true));
     setPre('back', csv(pack.back));
     console.log('[host] 立绘 URL：本地 ' + charStats.local + ' / 线上 ' + charStats.remote +
       '（char-local.json ' + Object.keys(charLocal).length + ' 条）');
-    setPre('audio', pack.audio);
+    // 复刻活动的 #retro 是目录名的一部分。保留原文件名，避免 URL 把后半段当成片段。
+    window.__SIM_BUTTON_SOUND__ = pack.hasButtonSound === true;
+    setPre('audio', (pack.audio || '{}').replace(/#retro\//gi, '%23retro/'));
     setPre('override', '');
     window.__SIM_SCENE__ = scene;
     step('加载引擎脚本 …');
@@ -680,6 +701,7 @@
       } catch (e) { /* noop */ }
     }, 1200);
 
+    await loadScript('sim-cg.js');
     await loadScript('sim-voice.js');
     var dq = new URLSearchParams(location.search);
     if (dq.get('drive') || dq.get('selftest')) await loadScript('sim-voice-selftest.js');

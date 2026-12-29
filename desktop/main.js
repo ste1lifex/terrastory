@@ -45,6 +45,7 @@ if (!app || !protocol) {
   process.exit(1);
 }
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
 const http = require('node:http');
 const nodeNet = require('node:net');
@@ -53,6 +54,7 @@ const fsp = fs.promises;
 
 const ROOT = path.resolve(__dirname, '..');
 const DATA = path.join(ROOT, 'data');
+const { findPortrait } = require('./portrait-assets');
 const LIB = path.join(DATA, 'library');
 const WEB = path.join(ROOT, 'web');
 const APP_ICON = path.join(WEB, process.platform === 'win32' ? 'terrastory-icon.ico' : 'terrastory-icon.png');
@@ -144,7 +146,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 // ------------------------------------------------------------------ 档案缓存
 const fileCache = new Map();   // path -> parsed json
-const idCache = { media: null, scene: null, audio: null, catalog: null };
+const idCache = { library: null, audio: null, catalog: null };
 
 function readJson(p) {
   if (fileCache.has(p)) return fileCache.get(p);
@@ -153,62 +155,63 @@ function readJson(p) {
   return v;
 }
 
-/** data/library/media 下是 <id>.<hash>.json，这里建 id -> 文件绝对路径 的索引 */
-function mediaIndex() {
-  if (idCache.media) return idCache.media;
-  const dir = path.join(LIB, 'media');
-  const map = new Map();
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { /* 数据还没镜像 */ }
-  for (const f of names) {
-    if (!f.endsWith('.json')) continue;
-    const stem = f.slice(0, -5);           // <id>.<hash>
-    const cut = stem.lastIndexOf('.');
-    map.set(cut > 0 ? stem.slice(0, cut) : stem, path.join(dir, f));
-  }
-  idCache.media = map;
-  return map;
+const libraryIndex = require('./library-index');
+function chapterFiles() {
+  if (!idCache.library) idCache.library = libraryIndex.snapshot(DATA);
+  return idCache.library;
 }
+function mediaIndex() { return chapterFiles().media; }
+function sceneIds() { return chapterFiles().scenes; }
 
-function sceneIds() {
-  if (idCache.scene) return idCache.scene;
-  const dir = path.join(LIB, 'scene');
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { /* noop */ }
-  idCache.scene = new Set(names.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)));
-  return idCache.scene;
-}
-
+const audioIndex = require('./audio-index');
 function audioIds() {
-  if (idCache.audio) return idCache.audio;
-  const dir = path.join(DATA, 'audio');
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { /* noop */ }
-  const set = new Set();
-  for (const d of names) if (fs.existsSync(path.join(dir, d, 'index.json'))) set.add(d);
-  idCache.audio = set;
-  return set;
+  if (!idCache.audio) idCache.audio = audioIndex.snapshot(DATA);
+  return idCache.audio;
+}
+
+// 旧目录未记录首发时间。按组补齐发行快照中的时间，既不联网也不覆盖用户目录。
+function publicationTimes(rows) {
+  const dates = new Map();
+  const valid = t => Number.isInteger(t) && t >= 1546300800 && t < 4102444800;
+  for (const row of rows) {
+    if (valid(row.publishedAt)) dates.set(row.groupId, row.publishedAt);
+  }
+  if (rows.some(e => (e.categoryTitle === '活动剧情' || e.categoryTitle === '故事集') && !dates.has(e.groupId))) {
+    try {
+      const data = fs.readFileSync(path.join(ROOT, 'terrastory', 'catalog-lite.json.gz'));
+      const raw = require('node:zlib').gunzipSync(data, { maxOutputLength: 12 * 1024 * 1024 });
+      for (const row of JSON.parse(raw.toString('utf8')).rows) {
+        if (valid(row.publishedAt) && !dates.has(row.groupId)) dates.set(row.groupId, row.publishedAt);
+      }
+    } catch { /* 无快照的源码版仍可按目录顺序查看。 */ }
+  }
+  return dates;
 }
 
 function catalog() {
   if (idCache.catalog) return idCache.catalog;
   const raw = readJson(path.join(LIB, 'catalog.json'));
+  const published = publicationTimes(raw);
   const media = mediaIndex();
   const scenes = sceneIds();
   const audio = audioIds();
-  const out = raw.map((e) => ({
+  const out = raw.map((e, catalogOrder) => ({
     id: e.id,
     title: e.title_zh || e.id,
     chapter: e.chapterTitle || '',
+    chapterEn: e.chapterTitle_en || '',
     category: e.categoryTitle || '',
     groupId: e.groupId || '',
+    publishedAt: published.get(e.groupId) || 0,
+    catalogOrder,
     tag: e.tag || '',
     seq: e.sequencePosition,
     total: e.sequenceTotal,
     langs: e.availableLanguages || ['zh'],
-    hasMedia: media.has(e.id),
+    hasMedia: media.has(e.id) && !e.id.startsWith('is_'),
     hasScene: scenes.has(e.id),
     hasAudio: audio.has(e.id),
+    audioStatus: audio.get(e.id) || null,
   }));
   idCache.catalog = out;
   return out;
@@ -246,7 +249,7 @@ function stats() {
   return {
     chapters: catalog().length,
     scenes: sceneIds().size,
-    media: mediaIndex().size,
+    media: catalog().filter((e) => e.hasMedia).length,
     dubbed: audioIds().size,
     assets: files,
     assetsMB: +(bytes / 1048576).toFixed(1),
@@ -348,6 +351,8 @@ const ASSET_ROOTS = (rel) => {
 };
 
 function findLocal(rel) {
+  const portrait = findPortrait(ROOT, rel);
+  if (portrait !== undefined) return portrait;
   // .prefab 这类 Unity 资源没有静态图/音，别去 CDN 白跑
   if (/\.(prefab|mat|asset|anim|controller|shader)$/i.test(rel)) return null;
   const idx = assetIndexMap();
@@ -474,6 +479,13 @@ function registerProtocol() {
     if (host === 'audio') {
       // tstory://audio/<sceneId>/<file>
       const p = safeJoin(path.join(DATA, 'audio'), rel);
+      if (p && path.basename(p) === 'index.json') {
+        const index = audioIndex.read(path.dirname(p));
+        if (!index) return new Response('no index', { status: 404 });
+        return new Response(JSON.stringify(index), { headers: {
+          'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*',
+        } });
+      }
       if (p && fs.existsSync(p)) return fileResponse(p, req);
       return new Response('no audio', { status: 404 });
     }
@@ -524,40 +536,57 @@ async function loadProgress() {
 let progressTimer = null;
 function saveProgressSoon() {
   clearTimeout(progressTimer);
-  progressTimer = setTimeout(async () => {
-    try {
-      await fsp.mkdir(path.dirname(progressPath()), { recursive: true });
-      await fsp.writeFile(progressPath(), JSON.stringify(progressCache, null, 1), 'utf8');
-    } catch (e) { log('进度写入失败', e.message); }
-  }, 400);
+  progressTimer = setTimeout(flushProgress, 400);
+}
+
+function flushProgress() {
+  if (!progressTimer || !progressCache) return;
+  clearTimeout(progressTimer);
+  progressTimer = null;
+  try {
+    fs.mkdirSync(path.dirname(progressPath()), { recursive: true });
+    const file = progressPath();
+    fs.writeFileSync(file + '.tmp', JSON.stringify(progressCache, null, 1), 'utf8');
+    fs.renameSync(file + '.tmp', file);
+  } catch (e) { log('进度写入失败', e.message); }
 }
 
 // ------------------------------------------------------------------ IPC
 function registerIpc() {
-  ipcMain.handle('ts:boot', async () => ({
-    mode: 'electron',
-    root: ROOT,
-    version: app.getVersion(),
-    electron: process.versions.electron,
-    chrome: process.versions.chrome,
-    stats: stats(),
-    catalog: catalog(),
-    progress: await loadProgress(),
-    locatorSource: (await loadLocator()).source,
-    cdn: CDN,
-  }));
+  ipcMain.handle('ts:boot', async () => {
+    // 首次下载前留在启动画面，入口由 decideEntry 决定。
+    if (!fs.existsSync(path.join(LIB, 'catalog.json'))) return { needsSetup: true };
+    // 从准备页回来时，后台可能刚刚写好了新的正文、演出、配音与资源清单。
+    fileCache.clear();
+    for (const key of Object.keys(idCache)) idCache[key] = null;
+    assetIndex = null;
+    return {
+      mode: 'electron',
+      root: ROOT,
+      textOnly: !fs.existsSync(path.join(DATA, 'voices', '_npc.wav')),
+      canDownload: true,
+      version: app.getVersion(),
+      electron: process.versions.electron,
+      chrome: process.versions.chrome,
+      stats: stats(),
+      catalog: catalog(),
+      progress: await loadProgress(),
+      // 只有打开旧演出引擎才需要立绘定位表，离线读正文不等 CDN。
+      locatorSource: idCache.locator?.source || '',
+      cdn: CDN,
+    };
+  });
 
   ipcMain.handle('ts:scene', async (_e, id) => {
     const p = path.join(LIB, 'scene', `${id}.json`);
     if (!fs.existsSync(p)) return { ok: false, error: '这个章节没有镜像正文' };
     const scene = readJson(p);
-    const audioPath = path.join(DATA, 'audio', id, 'index.json');
-    let audio = null;
-    try { if (fs.existsSync(audioPath)) audio = JSON.parse(fs.readFileSync(audioPath, 'utf8')); } catch { /* noop */ }
+    const audio = audioIndex.read(path.join(DATA, 'audio', id));
     return {
       ok: true,
       id,
       entry: catalogById().get(id) || null,
+      sourceProvider: scene.sourceProvider || null,
       lines: scene.lines || [],
       audio,
     };
@@ -941,6 +970,11 @@ async function restartBackend() {
 }
 
 function registerBackendIpc() {
+  ipcMain.handle('ts:open-mirror', async (event, url) => {
+    if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame ||
+        typeof url !== 'string' || !/^https:\/\/pan\.quark\.cn\/s\/[a-zA-Z0-9_-]+(?:\?pwd=[a-zA-Z0-9]+)?$/.test(url)) return;
+    await electron.shell.openExternal(url);
+  });
   ipcMain.handle('ts:backend:status', async () => backendSnapshot());
   ipcMain.handle('ts:api:base', async () => BACKEND.base || '');
   ipcMain.handle('ts:backend:restart', async () => {
@@ -963,8 +997,8 @@ const PACK_BACKEND_ERROR = String(process.env.TS_BACKEND_ERROR || '').trim();
 
 // ------------------------------------------------------------------ 入口判断
 /* 启动时先问后端 /api/setup/status：
- *   ready=true  → 已经在 index.html，什么都不用做
- *   ready=false → 窗口原地加载 web/setup.html（不弹任何系统对话框）
+ *   canBrowse=true → 直接浏览已保存的目录，缺少的章节可单独下载
+ *   没有目录 → 首次使用页
  *   后端没起来  → 加载 web/broken.html（纯静态兜底，说明多半是分片没解压全）
  * 准备完成点「进入」是 setup 页自己 loadFile('index.html')，不重启窗口。 */
 function httpJson(url, timeout) {
@@ -1010,53 +1044,28 @@ function loadSetupPage() {
   return win.loadFile(SETUP_HTML, { query: { api: BACKEND.base || '' } });
 }
 
-/* 正常界面（index.html）的导航栏里加一个「准备」入口 —— 素材更新 / 被误删 /
- * 想补配音模型时不用重装，也不用记命令行：点它就回到同一套准备页。
- * 只在 Electron 里注入（index.html 本身保持无构建、浏览器模式也能用）。 */
-function injectSetupEntry() {
-  if (!win || TEST_MODE) return;
-  let url = '';
-  try { url = win.webContents.getURL(); } catch { return; }
-  if (!/\/index\.html(?:$|[?#])/.test(url)) return;
-  const code = `(function () {
-    try {
-      if (document.getElementById('navSetup')) return true;
-      var nav = document.querySelector('.nav-links');
-      if (!nav) return false;
-      var a = document.createElement('a');
-      a.id = 'navSetup';
-      a.href = 'setup.html';
-      a.textContent = '准备';
-      a.title = '下载 / 补齐素材与配音模型，或检查剧情更新';
-      a.addEventListener('click', function (ev) {
-        ev.preventDefault();
-        var b = '';
-        try { b = window.terrastory.apiBase(); } catch (e) { b = ''; }
-        location.href = 'setup.html' + (b ? '?api=' + encodeURIComponent(b) : '');
-      });
-      nav.appendChild(a);
-      return true;
-    } catch (e) { return false; }
-  })()`;
-  win.webContents.executeJavaScript(code, true).catch(() => { /* 页面还没就绪 */ });
-}
-
 async function decideEntry(snap) {
   if (!win) return;
   if (!snap || snap.state !== 'ready' || !snap.base) return showBroken(snap);
   let r = await httpJson(snap.base + '/api/setup/status?light=1', 6000);
   if (!r.ok && (r.timeout || r.error)) r = await httpJson(snap.base + '/api/setup/status?light=1', 6000);
   if (r.ok && r.data && typeof r.data.ready === 'boolean') {
-    if (r.data.ready) {
-      log('[setup] 素材、索引与配音模型都已就绪，直接进主界面');
+    if (r.data.canBrowse ?? r.data.canRead ?? r.data.ready) {
+      log('[setup] 剧情目录已就绪，直接进主界面');
       return;
     }
     const missing = (r.data.items || []).filter((i) => !i.ready).map((i) => i.key);
     log('[setup] 还缺：', missing.join(',') || '?', '→ 加载准备页');
     try {
-      await loadSetupPage();
+      if (r.data.running) await loadSetupPage();
+      else await win.loadFile(path.join(WEB, 'welcome.html'), { query: { api: BACKEND.base || '' } });
+      // 首次启动的占位目录仍在等后端，后退到它会一直停在启动画面。
+      const history = win.webContents.navigationHistory;
+      if (history.getActiveIndex() === 1 && history.getEntryAtIndex(0)?.url === pathToFileURL(path.join(WEB, 'index.html')).href) {
+        history.removeEntryAtIndex(0);
+      }
     } catch (e) {
-      log('[setup] setup.html 加载失败', e.message);
+      log('[setup] 启动页面加载失败', e.message);
       await showBroken(snap);
     }
     return;
@@ -1113,7 +1122,6 @@ function createWindow() {
    * 后端就绪事件可能发生在换页之前，不发这一下页面会以为后端地址是空串。 */
   win.webContents.on('did-finish-load', () => {
     try { win.webContents.send('ts:backend', backendSnapshot()); } catch { /* 忽略 */ }
-    injectSetupEntry();
   });
 
   // 快捷键：F12 devtools / Ctrl+R 重载 / Ctrl+Shift+I
@@ -1122,15 +1130,27 @@ function createWindow() {
       log('[renderer:' + level + ']', message);
     });
   }
+  // Windows 鼠标侧键使用同一份页面历史，保留网页的离开确认。
+  win.on('app-command', (event, command) => {
+    const history = win.webContents.navigationHistory;
+    if (command === 'browser-backward' && history.canGoBack()) {
+      event.preventDefault();
+      history.goBack();
+    } else if (command === 'browser-forward' && history.canGoForward()) {
+      event.preventDefault();
+      history.goForward();
+    }
+  });
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown') return;
     if (input.key === 'F12') { win.webContents.toggleDevTools(); e.preventDefault(); }
     if (input.control && input.key.toLowerCase() === 'r') { win.webContents.reload(); e.preventDefault(); }
-    /* Ctrl+Alt+P：从任何页面回到「准备」（素材 / 模型 / 检查更新）。
-     * 导航栏里的「准备」是主入口，这个快捷键给键盘党和排障用。 */
+    // Ctrl+Alt+P 快速打开下载管理。已经在当前页时保留任务与选择。
     if (input.control && input.alt && input.key.toLowerCase() === 'p') {
       e.preventDefault();
-      loadSetupPage().catch((err) => log('[setup] 打开准备页失败', err.message));
+      if (!/\/setup\.html(?:$|[?#])/.test(win.webContents.getURL())) {
+        loadSetupPage().catch((err) => log('[setup] 打开下载管理失败', err.message));
+      }
     }
   });
 
@@ -2479,7 +2499,7 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => { app.quit(); });
 app.on('activate', () => { if (!win) createWindow(); });
 /* 退出必须把 uvicorn（及其派生进程）一起带走，Windows 下要整棵进程树 */
-app.on('before-quit', () => { stopBackendSync(); });
+app.on('before-quit', () => { flushProgress(); stopBackendSync(); });
 app.on('will-quit', () => { stopBackendSync(); });
 process.on('exit', () => { stopBackendSync(); });
 process.on('uncaughtException', (e) => log('未捕获异常', e.stack || e));

@@ -24,7 +24,7 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]      # F:\terrastory
+ROOT = Path(__file__).resolve().parents[2]      # 仓库根
 OSS_CANDIDATES = [ROOT / "pipeline" / "oss", ROOT / "_probe" / "oss"]
 OSS = next((q for q in OSS_CANDIDATES if q.is_dir()), OSS_CANDIDATES[0])
 OUT = ROOT / "web" / "sim"

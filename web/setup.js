@@ -1,63 +1,38 @@
 'use strict';
-/**
- * 准备页（web/setup.html）—— 首次准备 + 之后随时回来「检查更新 / 修复素材」。
- *
- * 后端接口（app.py）：
- *   GET  /api/setup/status             各块就绪 / 体积 / 磁盘
- *   POST /api/setup/start              {what: assets|model|indexes|all, force}
- *   GET  /api/setup/job/{id}           进度（800ms 轮询）
- *   POST /api/setup/job/{id}/cancel    取消（后端杀进程树）
- *
- * 入口：
- *   - Electron 启动时 /api/setup/status 的 ready=false → 窗口直接加载本页
- *   - 正常界面导航栏的「准备」（main.js 注入）→ 随时回来
- *   - 素材更新 / 被误删 → 「检查更新 / 修复素材」强制重扫（bootstrap --force，
- *     已下好的文件不会重下，只补新增 / 缺失 / 损坏的）
- *
- * 配音模型不是可选项：没有它「生成」页无法配音，状态里的 ready 也要求它。
- * 页面会写清这个后果，但不把「跳过」当成一等公民 —— 只有素材 + 索引先齐、
- * 模型还没下完时，才留一个低优先级的「先进入（配音暂不可用）」。
- */
+// 新用户先选要用的功能。下载和更新计划与可单独修复的文件分开。
 (function () {
-  const UI_ORDER = ['assets', 'model', 'indexes'];
-  const NUM = { assets: '①', model: '②', indexes: '③' };
-  const TITLES = {
-    assets: '剧情与美术素材',
-    model: '配音模型',
-    indexes: '索引',
-  };
+  const DUB = ['runtime', 'model', 'voices'];
+  const UI_ORDER = ['reading', 'assets', 'indexes', ...DUB];
+  const NUM = { reading: '01', assets: '02', indexes: '03', runtime: '04', model: '05', voices: '06' };
+  const TITLES = { reading: '剧情正文', assets: '剧情与演出素材', runtime: '配音运行环境', model: '配音模型', voices: '参考音色', indexes: '本地索引' };
   const SUBTITLE = {
-    assets: '剧情目录 / 章节正文 / 立绘 / 背景 / 音效 / 参考音色',
-    model: 'GLM-TTS 权重 + 推理代码；没有它「生成」页无法配音',
-    indexes: '搜索索引 / 拼音索引 / 立绘缩略图',
+    reading: '多语正文、档案、模组与集成战略',
+    assets: '包含正文、演出剧本、立绘、插画、音乐与音效',
+    runtime: '独立的 Python 与推理依赖，按需安装',
+    model: '生成新配音时使用，收听已有配音无需模型',
+    voices: '角色、旁白与 NPC 的参考录音及名称映射',
+    indexes: '台词搜索、拼音和有立绘时的缩略图',
   };
-  const ACT_LABEL = {
-    assets: '开始下载',
-    model: '开始下载',
-    indexes: '建立索引',
-  };
-  const READY_ACT = {
-    assets: '检查更新 / 修复',
-    model: '校验 / 补全',
-    indexes: '重建索引',
-  };
-  const EST_FALLBACK = {
-    assets: '约 8 GB',
-    model: '约 8.3 GB',
-    indexes: '约 30 MB',
-  };
-
+  const ACT_LABEL = { reading: '准备正文', assets: '补齐演出', runtime: '安装环境', voices: '下载音色', model: '下载模型', indexes: '建立索引' };
+  const READY_ACT = { reading: '更新正文', assets: '更新与修复', runtime: '重新安装', voices: '更新音色', model: '校验模型', indexes: '重建索引' };
+  const EST_FALLBACK = { reading: '约 440 MB', assets: '约 8.3 GB', runtime: '约 2.6 GB', voices: '约 205 MB', model: '约 8.3 GB', indexes: '约 30 MB' };
+  const PLANS = { reading: ['reading', 'indexes'], core: ['assets', 'indexes'], dub: DUB };
+  const params = new URLSearchParams(location.search);
+  const initial = history.state?.setupPlan || params.get('plan');
+  const fromLibrary = params.get('from') === 'library' || params.has('plan');
   const $ = (sel) => document.querySelector(sel);
   const state = {
     status: null,
     job: null,
     jobTimer: 0,
     statusTimer: 0,
-    readonlyArmed: 0,
+    plan: initial === 'all' ? 'dub' : Object.hasOwn(PLANS, initial) ? initial : null,
+    retry: null,
     locked: false,
   };
 
   // ------------------------------------------------------------ 后端地址
+  let initialBase = '';
   function apiBase() {
     // Electron 换页时后端可能比窗口晚就绪，主进程会把地址写进 ?api=
     // （preload 的 --ts-api-base 是窗口创建时固定的，换页后可能还是空串）
@@ -69,10 +44,10 @@
     } catch (e) { /* 没有 URLSearchParams 的环境 */ }
     try {
       if (window.terrastory && typeof window.terrastory.apiBase === 'function') {
-        return String(window.terrastory.apiBase() || '').replace(/\/+$/, '');
+        return String(window.terrastory.apiBase() || initialBase).replace(/\/+$/, '');
       }
     } catch (e) { /* 浏览器模式没有 preload */ }
-    return String(window.tsApiBase || '').replace(/\/+$/, '');
+    return String(window.tsApiBase || initialBase).replace(/\/+$/, '');
   }
 
   async function api(path, opts) {
@@ -170,6 +145,7 @@
   }
 
   function itemByKey(data, key) {
+    if (key === 'reading') return data?.reading || null;
     if (!data || !data.items) return null;
     for (let i = 0; i < data.items.length; i += 1) {
       if (data.items[i].key === key) return data.items[i];
@@ -196,9 +172,10 @@
       itemStatus = 'done';
     }
     const completed = itemStatus === 'done' || (ready && !ji);
-    const percent = completed ? 100 : (ji ? pctOf(ji) : pctOf(base));
+    const percent = completed ? 100 : Math.min(99, ji ? pctOf(ji) : pctOf(base));
     const done = ji && ji.done ? ji.done : (base.bytes || 0);
     const total = ji && ji.total ? ji.total : estOf(base);
+    const steps = ji && ji.unit === 'steps';
     const speed = ji ? (Number(ji.speed) || 0) : 0;
     const phase = ji && ji.phase ? ji.phase : '';
 
@@ -225,7 +202,7 @@
     card.querySelector('[data-role="pct"]').textContent = completed
       ? '已就绪'
       : (total ? percent.toFixed(percent >= 10 ? 0 : 1) + '%' : '—');
-    card.querySelector('[data-role="bytes"]').textContent = completed
+    card.querySelector('[data-role="bytes"]').textContent = steps ? done + ' / ' + total + ' 步' : completed
       ? fmtBytes(done)
       : (total ? fmtBytes(done) + ' / ' + fmtBytes(total) : (done ? fmtBytes(done) : ''));
     card.querySelector('[data-role="speed"]').textContent = running ? fmtSpeed(speed) : '';
@@ -240,10 +217,7 @@
     } else if (itemStatus === 'cancelled') {
       phaseEl.textContent = '已取消（已下载的文件会保留）';
     } else if (completed) {
-      phaseEl.textContent = key === 'indexes'
-        ? '索引已建立（素材更新后可在这里重建）'
-        : (key === 'assets' ? '文件已就绪（剧情更新后点「检查更新 / 修复」）'
-          : '文件已就绪（可点「校验 / 补全」修复或补增量）');
+      phaseEl.textContent = key === 'reading' && base.count ? base.count.toLocaleString() + ' 条正文' : '';
     } else {
       phaseEl.textContent = '';
     }
@@ -255,46 +229,119 @@
     hint.textContent = hintText;
 
     const act = card.querySelector('[data-role="act"]');
-    act.disabled = !!running;
-    if (itemStatus === 'running') {
-      act.textContent = '进行中…';
-    } else if (itemStatus === 'failed') {
-      act.textContent = '重试';
-      act.disabled = false;
-    } else if (itemStatus === 'cancelled') {
-      act.textContent = (Number((ji && ji.done) || 0) > 0) ? '继续下载' : ACT_LABEL[key];
-      act.disabled = false;
-    } else if (key === 'indexes' && !assetsReady()) {
-      act.textContent = '先下完素材';
-      act.disabled = true;
-    } else if (completed) {
-      act.textContent = READY_ACT[key] || '重新检查';
-    } else {
-      act.textContent = ACT_LABEL[key] || '开始';
+    const blocked = key === 'indexes' && !canRead() && !state.status?.reading?.count;
+    act.disabled = !!running || blocked || !state.status || state.locked;
+    if (itemStatus === 'running') act.textContent = '进行中…';
+    else if (blocked) act.textContent = '先准备正文';
+    else if (itemStatus === 'failed') act.textContent = '重试';
+    else if (completed) act.textContent = READY_ACT[key];
+    else act.textContent = ACT_LABEL[key];
+  }
+
+  function ready(key) { return !!itemByKey(state.status, key)?.ready; }
+  function canRead() { return state.status?.canRead ?? ready('assets'); }
+  function complete(plan) { return PLANS[plan].every(ready); }
+  function running() { return ['queued', 'running'].includes(state.job?.status); }
+  function estimate(plan) {
+    return PLANS[plan].reduce((sum, key) => {
+      const item = itemByKey(state.status, key);
+      return sum + (item && !item.ready ? Math.max(0, estOf(item) - item.bytes) : 0);
+    }, 0);
+  }
+
+  function paintDub(plan, busy) {
+    const kit = $('#dubKit');
+    kit.hidden = plan !== 'dub';
+    const status = state.status;
+    const engine = status?.engine;
+    $('#goGen').hidden = plan !== 'dub' || busy || !status?.dubReady || !status?.reading?.count;
+    if (kit.hidden || !status) return;
+    $('#engineName').textContent = engine?.title || '本地配音';
+    $('#dubSummary').textContent = DUB.filter(ready).length + ' / 3 项已就绪';
+    const parts = $('#dubParts');
+    parts.replaceChildren();
+    for (const key of DUB) {
+      const item = itemByKey(status, key);
+      const line = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = TITLES[key] + (key === 'runtime' && engine?.version ? ' v' + engine.version : '');
+      const size = document.createElement('span');
+      size.textContent = ready(key) ? '已就绪' : item?.estBytes ? '约 ' + fmtBytes(item.estBytes) : EST_FALLBACK[key];
+      size.classList.toggle('dub-ok', ready(key));
+      const action = document.createElement('button');
+      action.type = 'button';
+      action.textContent = ready(key) ? READY_ACT[key] : ACT_LABEL[key];
+      action.disabled = busy || state.locked;
+      action.dataset.part = key;
+      action.addEventListener('click', () => onCardAction(key));
+      line.append(title, size, action);
+      parts.append(line);
     }
-    act.title = key === 'indexes' && !assetsReady() ? '素材下载完成后才能建立索引' : '';
+    $('#dubDisk').textContent = ready('runtime')
+      ? '收听已有配音无需运行环境。'
+      : '运行环境解压后约 ' + fmtBytes(engine?.installedBytes || 4.5 * 1024 ** 3) + '，安装时需要额外临时空间。';
+    $('#importRuntime').disabled = busy || state.locked || !engine?.downloadBytes;
+    $('#quarkRuntime').hidden = !/^https:\/\/pan\.quark\.cn\/s\/[a-zA-Z0-9_-]+(?:\?pwd=[a-zA-Z0-9]+)?$/.test(engine?.mirror || '');
+    $('#removeRuntime').hidden = !engine?.managed;
+    $('#removeRuntime').disabled = busy || state.locked;
   }
 
-  function assetsReady() {
-    const a = itemByKey(state.status, 'assets');
-    return !!(a && a.ready);
+  async function importRuntime(file) {
+    if (!file || state.locked || running()) return;
+    state.removeError = null;
+    state.retry = null;
+    // 只将用户选中的原始文件交给本机服务，不信任 URL 查询参数，也不跟随重定向。
+    const base = location.protocol === 'file:' ? window.terrastory?.apiBase?.() : location.origin;
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(base || '') || base !== (apiBase() || location.origin)) {
+      state.removeError = '请在桌面应用或本机服务中导入。';
+    } else if (!/\.zip$/i.test(file.name) || file.size !== state.status?.engine?.downloadBytes) {
+      state.removeError = '请选择完整的 ' + state.status.engine.title + ' 配音环境 ZIP（' +
+        fmtBytes(state.status.engine.downloadBytes) + '），无需解压。';
+    }
+    if (state.removeError) return paintAll();
+    clearTimeout(state.statusTimer);
+    const controller = new AbortController();
+    state.importController = controller;
+    state.job = { what: 'runtime', label: '导入配音环境', status: 'running',
+      phase: '正在读取本地 ZIP，请保持页面打开…', items: {} };
+    $('#setupFiles').open = false;
+    setLog([]);
+    paintAll();
+    try {
+      const res = await fetch(base + '/api/setup/import-runtime', {
+        method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' },
+        redirect: 'error', signal: controller.signal,
+      });
+      const r = await res.json();
+      if (!res.ok) throw new Error(r.detail || '无法导入所选文件');
+      state.job = { id: r.jobId, what: 'runtime', imported: true, status: 'queued', items: {} };
+      startJobPolling();
+    } catch (e) {
+      state.job = null;
+      if (!controller.signal.aborted) state.removeError = e.message;
+      await refreshStatus();
+    } finally {
+      state.importController = null;
+      paintAll();
+    }
   }
 
-  function modelReady() {
-    const m = itemByKey(state.status, 'model');
-    return !!(m && m.ready);
-  }
-
-  /** 素材 + 索引（阅读 / 演出的最低要求）。 */
-  function coreReady() {
-    const a = itemByKey(state.status, 'assets');
-    const i = itemByKey(state.status, 'indexes');
-    return !!(a && a.ready && i && i.ready);
-  }
-
-  /** 三块都齐：/api/setup/status 的 ready 也是这个口径（配音模型不是可选项）。 */
-  function allReady() {
-    return coreReady() && modelReady();
+  async function removeRuntime() {
+    if (state.locked || running() || !state.status?.engine?.managed) return;
+    if (!window.confirm('卸载配音运行环境？模型、参考音色、剧情和已经生成的配音都会保留。')) return;
+    state.locked = true;
+    state.removeError = null;
+    state.retry = null;
+    paintAll();
+    try {
+      await api('/api/setup/remove-runtime', { method: 'POST', body: JSON.stringify({ confirm: state.status.engine.key }) });
+      await refreshStatus();
+    } catch (e) {
+      state.removeError = e.message;
+    } finally {
+      state.locked = false;
+      paintAll();
+    }
   }
 
   function paintAll() {
@@ -302,96 +349,161 @@
     paintChrome();
   }
 
-  // ------------------------------------------------------------ 页脚 / 顶部
-  function paintChrome() {
-    const running = state.job && (state.job.status === 'queued' || state.job.status === 'running');
-    const core = coreReady();
-    const all = allReady();
-    const status = state.status;
-    const btnAll = $('#btnAll');
-    const btnCancel = $('#btnCancel');
-    const btnCheck = $('#btnCheck');
-    const btnEnter = $('#btnEnter');
-    const btnReadonly = $('#btnReadonly');
-
-    btnAll.hidden = !!running || all;
-    btnCancel.hidden = !running;
-    btnCheck.hidden = !!running || !assetsReady() || all;
-    btnEnter.hidden = !all;
-    btnReadonly.hidden = !(core && !all) || !!running;
-
-    if (running) {
-      btnCancel.disabled = state.job.status === 'queued';
-      btnCancel.textContent = state.job && state.job.phase === '正在取消…' ? '正在取消…' : '取消';
-    }
-    if (!running && state.job && state.job.status === 'failed') {
-      btnAll.textContent = '重试';
-    } else if (!running && core && !all) {
-      btnAll.textContent = '下载配音模型';
-    } else if (!running && !core && assetsPartial()) {
-      btnAll.textContent = '继续准备';
-    } else {
-      btnAll.textContent = '全部开始';
-    }
-    btnReadonly.textContent = state.readonlyArmed
-      ? '仍要进入？配音暂不可用' : '先进入（配音暂不可用）';
-    btnReadonly.classList.toggle('is-warn', !!state.readonlyArmed);
-
-    const sub = $('#setupSub');
-    if (running) {
-      const j = state.job;
-      sub.textContent = (j.what === 'all' ? '正在准备：' : '正在处理：')
-        + (j.phase || '准备中') + (j.percent ? ' · ' + Math.round(j.percent) + '%' : '');
-    } else if (all) {
-      sub.textContent = '准备完成，可以进入应用。';
-    } else if (core) {
-      sub.textContent = '素材与索引已就绪；配音模型还没下载 —— 阅读 / 演出可用，但「生成」页无法配音。';
-    } else if (status) {
-      sub.textContent = '还缺一些文件。点「全部开始」一次备齐；之后剧情更新或素材损坏，也能回到这里修复。';
-    } else {
-      sub.textContent = '正在检查本地文件…';
-    }
-
-    const disk = $('#setupDisk');
-    if (status && status.disk && status.disk.free >= 0) {
-      const free = Number(status.disk.free) || 0;
-      const need = estimateNeed();
-      disk.textContent = '磁盘剩余 ' + fmtBytes(free)
-        + (need > 0 && free < need ? ' · 还差约 ' + fmtBytes(need - free) : '');
-      disk.classList.toggle('is-warn', need > 0 && free < need);
-    } else {
-      disk.textContent = '';
-    }
-
-    const note = $('#setupNote');
-    if (state.job && state.job.status === 'failed') {
-      note.textContent = '任务失败：点「重试」会从断点继续，已下载的不会丢；原因见上面对应卡片和日志。';
-      note.classList.add('is-warn');
-    } else if (state.readonlyArmed) {
-      note.textContent = '再点一次就带着现有文件进入：阅读 / 演出可用，「生成」页的配音不可用，之后可回「准备」补下载。';
-      note.classList.add('is-warn');
-    } else if (core && !all) {
-      note.textContent = '配音模型未下载：可以先进去阅读 / 演出，但「生成」页无法配音；建议下完再进入。';
-      note.classList.add('is-warn');
-    } else {
-      note.textContent = '素材、索引、配音模型都就绪后点「进入」；之后在应用里也能从导航的「准备」回到这里检查更新。';
-      note.classList.remove('is-warn');
-    }
+  function elapsed(job, fallback) {
+    const t = Number(job.startedAt || 0);
+    const start = t > 0 ? (t < 1e12 ? t * 1000 : t) : fallback;
+    return Math.max(0, Math.floor((Date.now() - start) / 1000)) + ' 秒';
   }
 
-  function assetsPartial() {
-    const a = itemByKey(state.status, 'assets');
-    return !!(a && !a.ready && Number(a.bytes) > 0);
+  function showResult(text, warning = false) {
+    const result = $('#catalogResult');
+    result.textContent = text || '';
+    result.hidden = !text;
+    result.classList.toggle('is-warn', warning);
   }
 
-  function estimateNeed() {
-    if (!state.status) return 0;
-    let need = 0;
-    (state.status.items || []).forEach((it) => {
-      if (it.ready) return;
-      need += Math.max(0, (Number(it.estBytes) || 0) - (Number(it.bytes) || 0));
+  function refreshCatalogCheck() {
+    state.stopCheck?.();
+    showResult('');
+    if (!state.status?.canBrowse || running() || state.locked) return;
+    state.stopCheck = window.catalogUpdates.check(() => apiBase() + '/api/setup/catalog-check', data => {
+      if (data.status === 'checking') return;
+      if (data.status === 'failed') return showResult(data.hint || '暂时无法检查更新。本地目录仍可用。', true);
+      const offer = window.catalogUpdates.notice(data);
+      if (offer) showResult(offer + '。点击「仅更新目录」获取最新列表。');
     });
-    return need;
+  }
+
+  function paintProgress() {
+    const j = state.job;
+    const live = $('#setupLive');
+    live.hidden = !running();
+    if (live.hidden) return;
+    const parts = Object.values(j.items || {});
+    const current = parts.find(x => x.status === 'running');
+    const step = parts.indexOf(current) + 1;
+    const pct = Math.min(99, Math.floor(current?.percent || 0));
+    $('#liveTitle').textContent = (step && parts.length > 1 ? step + ' / ' + parts.length + '　' : '') + (current?.phase || j.phase || '开始准备…');
+    $('#livePct').textContent = current?.total ? pct + '%' : '';
+    $('#liveBar').style.width = pct + '%';
+    $('#liveBar').classList.toggle('is-indeterminate', !current?.total);
+    const info = [];
+    if (j.what === 'catalog') {
+      $('#liveTitle').textContent = j.phase || current?.phase || '正在获取剧情目录…';
+      info.push('已用 ' + elapsed(j, state.jobStarted));
+    }
+    if (current?.unit === 'steps') info.push('已完成 ' + current.done + ' / ' + current.total + ' 步');
+    else if (current?.total) {
+      info.push('本地已有 ' + fmtBytes(current.done) + ' / 约 ' + fmtBytes(current.total));
+      if (current.speed > 0) info.push(fmtSpeed(current.speed), fmtEta(current.done, current.total, current.speed));
+    }
+    $('#liveStats').textContent = info.filter(Boolean).join('　·　');
+  }
+
+  // 完整性检查会逐个核对本地文件，只在用户主动检查或选择下载全部表情后运行。
+  async function checkPortraits() {
+    if (running() || state.locked || !state.status) return;
+    const output = $('#portraitStatus');
+    state.locked = true;
+    state.portraits = null;
+    output.textContent = '正在检查本机的立绘和表情…';
+    paintAll();
+    try {
+      const result = await api('/api/setup/portraits');
+      const count = item => item.available.toLocaleString() + ' / ' + item.required.toLocaleString();
+      output.textContent = '立绘 ' + count(result.character) + '　·　表情 ' + count(result.expression);
+      state.portraits = result;
+    } catch (e) {
+      output.textContent = e.message || '检查未完成，请重试。';
+    } finally {
+      state.locked = false;
+      paintAll();
+    }
+  }
+
+  function paintChrome() {
+    const status = state.status;
+    const busy = running();
+    const plan = state.plan || 'reading';
+    const done = complete(plan);
+    const retry = state.retry;
+    const enter = $('#btnEnter'), start = $('#btnAll'), cancel = $('#btnCancel');
+    const error = $('#setupErr');
+    paintDub(plan, busy);
+    $('#portraitPlan').hidden = plan !== 'core';
+    const faces = $('#withExpressions');
+    faces.disabled = $('#checkPortraits').disabled = !status || busy || state.locked;
+    const addFaces = plan === 'core' && faces.checked &&
+      (!state.portraits || state.portraits.expression.missing > 0 || state.portraits.character.missing > 0);
+    const inputs = $('#setupPlans');
+    inputs.disabled = !status || busy || state.locked;
+    for (const input of inputs.querySelectorAll('input')) {
+      const p = input.value, n = estimate(p);
+      input.checked = p === plan;
+      inputs.querySelector('[data-size="' + p + '"]').textContent = !status ? '正在检查…' :
+        complete(p) ? (p === 'core' && addFaces ? '基础素材已就绪' : '已就绪') :
+        n ? '约需 ' + fmtBytes(n) + (p === 'core' && addFaces ? '，表情另计' : '') : '检查缺失文件';
+    }
+    paintProgress();
+    cancel.hidden = !busy;
+    cancel.disabled = state.job?.phase === '正在取消…' || state.locked;
+    cancel.textContent = cancel.disabled ? '正在停止…' : '停止任务';
+    const background = busy && (
+      (jobItem('indexes')?.status === 'running' && (canRead() || jobItem('reading')?.status === 'done' || jobItem('assets')?.status === 'done'))
+      || (status?.reading?.count && DUB.some(key => jobItem(key)?.status === 'running')));
+    const browse = status?.canBrowse || canRead();
+    // 已有目录时通过主导航切换。首次准备完成后仍提供明确的进入按钮。
+    $('#nav').hidden = !browse && !(fromLibrary && !status);
+    $('#navStat').textContent = busy ? 'DOWNLOADING' : 'LOCAL · 本地库';
+    enter.hidden = !background && (busy || !browse || !state.firstSetup);
+    enter.textContent = background ? '先进入阅读' : '进入剧情库';
+    $('#welcomeBack').hidden = !status || browse || busy;
+    start.hidden = busy || (done && !retry && !addFaces);
+    start.disabled = state.locked || !status;
+    start.classList.toggle('is-accent', enter.hidden);
+    $('#btnCatalog').disabled = !status || busy || state.locked;
+    $('#catalogLocal').textContent = window.catalogUpdates.describe(status?.catalog, !browse);
+    $('#btnCheck').hidden = busy || !browse || !!retry || plan === 'dub' || !done;
+    $('#btnCheck').disabled = state.locked;
+    $('#btnCheck').textContent = plan === 'reading' ? '更新正文' : '更新与修复素材';
+    const action = plan === 'dub' ? '安装缺少的配音组件' :
+      addFaces && ready('assets') ? '补齐立绘与表情' :
+      plan === 'reading' && canRead() ? '建立索引' :
+      plan === 'core' && canRead() ? '补齐演出素材' : '开始下载';
+    start.textContent = !status ? '正在检查…' : retry ? (retry.cancelled ? '继续任务' : '重试') : action;
+    $('#setupTitle').textContent = busy ? (state.job.label || '正在准备剧情库') : '下载管理';
+    $('#setupSub').textContent = background ? '正文已保存，可先进入阅读。其余任务会在后台继续。' :
+      state.importController ? '正在传输配音环境，请保持本页打开。' :
+      busy && browse ? '任务在后台继续，可以切换到其他页面。请保持应用开启。' :
+      busy ? '保持应用开启。停止后可从已保存的文件继续。' :
+      !status ? '正在检查本地文件…' :
+      plan === 'dub' ? '只下载配音需要的组件，已有章节和音频可以继续使用。' :
+      canRead() ? '已保存 ' + (status.reading?.count || 0).toLocaleString() + ' 条正文。现在就能阅读，也可以继续补充内容。' :
+      browse ? '已下载 ' + (status.reading?.count || 0) + ' / ' + (status.reading?.total || status.catalog?.count || 0) + ' 条正文。也可以回到剧情库按章下载。' :
+      '这里可以批量下载全库内容，或返回首页挑选需要的章节。';
+
+    const free = status?.disk?.free ?? -1;
+    const install = status?.engine?.installedBytes || 0;
+    const need = plan === 'dub' && !ready('runtime') ?
+      Math.max(estimate(plan) + install - (status?.engine?.downloadBytes || 0),
+        install + (status?.engine?.downloadBytes || 0)) : estimate(plan);
+    const low = free >= 0 && need > free;
+    const disk = $('#setupDisk');
+    disk.textContent = free < 0 || busy ? '' : '磁盘可用 ' + fmtBytes(free) + (low ? '，预计还差 ' + fmtBytes(need - free) : '');
+    disk.classList.toggle('is-warn', low);
+    const note = $('#setupNote');
+    note.classList.toggle('is-warn', low && !busy);
+    note.textContent = busy ? '下载进度根据已保存文件估算。日志里可以查看具体步骤。' :
+      low ? '可改选体积更小的方案，或释放磁盘空间后再试。' :
+      retry ? '会继续刚才的任务，已经完成的文件会保留。' :
+      plan === 'dub' ? (done ? '组件已就绪。下载章节正文后即可在生成页配音。' : '可分别安装，或一次补齐缺少的组件。中断后可继续下载。') :
+      addFaces ? '会复用本机已有的立绘与表情。下载中断后可以继续。' :
+      done ? '正文已保存在本机。下次打开会直接进入剧情库。' :
+      plan === 'reading' ? '只下载正文，在本机建立搜索索引。无需显卡或配音模型。' :
+      plan === 'core' ? '已有正文可以复用。演出可离线回放，无需配音模型。' :
+      '播放本机已有配音无需安装组件。';
+    error.hidden = !state.removeError && (!retry || retry.cancelled);
+    error.textContent = error.hidden ? '' : state.removeError || retry.hint || retry.error || '任务中断，请重试。';
   }
 
   // ------------------------------------------------------------ 日志
@@ -419,15 +531,22 @@
   async function refreshStatus() {
     try {
       const data = await api('/api/setup/status');
+      const first = !state.status;
       state.status = data;
-      paintAll();
-      const running = data.running || null;
-      if (running && (!state.job || state.job.id !== running.id)) {
-        state.job = Object.assign({ items: {} }, running);
+      if (first) state.firstSetup = !data.canBrowse && !canRead();
+      if (!state.plan) state.plan = ready('assets') ? 'core' : 'reading';
+      const active = data.running;
+      if (active && (!state.job || state.job.id !== active.id)) {
+        state.job = Object.assign({ items: {} }, active);
+        state.plan = planFor(active.what);
+        if (state.plan === 'core') $('#withExpressions').checked = !!active.withExpressions;
+        state.retry = null;
         startJobPolling();
       }
+      paintAll();
       return data;
     } catch (e) {
+      if (!state.status) $('#welcomeBack').hidden = false;
       $('#setupSub').textContent = '后端还没就绪，正在重试…（' + e.message + '）';
       $('#setupDisk').textContent = '';
       clearTimeout(state.statusTimer);
@@ -439,24 +558,44 @@
   function startJobPolling() {
     stopJobPolling();
     if (!state.job || !state.job.id) return;
+    const id = state.job.id;
+    state.jobStarted = Date.now();
+    const seq = state.pollSeq;
     const tick = async () => {
       try {
-        const job = await api('/api/setup/job/' + encodeURIComponent(state.job.id));
+        const job = await api('/api/setup/job/' + encodeURIComponent(id));
+        if (state.pollSeq !== seq || state.job?.id !== id) return;
         state.job = job;
-        paintAll();
+        if (job.what === 'core' || job.what === 'assets') $('#withExpressions').checked = !!job.withExpressions;
         setLog(job.logTail);
-        if (job.status === 'queued' || job.status === 'running') {
+        if (running()) {
+          paintAll();
           state.jobTimer = setTimeout(tick, 800);
           return;
         }
         stopJobPolling();
+        const failed = job.status !== 'done';
+        if (job.what === 'catalog') {
+          if (failed) showResult(job.status === 'cancelled' ? '已停止更新目录。' : (job.hint || job.error || '更新失败，请重试。'), true);
+          else showResult(job.hint || '剧情目录已更新。');
+        }
+        const step = Object.values(job.items || {}).find(it => ['failed', 'cancelled'].includes(it.status));
+        if (failed && job.imported && job.status !== 'cancelled') {
+          state.removeError = job.hint || job.error || '导入失败，请重新选择环境 ZIP。';
+        }
+        state.retry = failed && !job.imported && job.what !== 'catalog' ? {
+          what: step?.key === 'indexes' && job.what !== 'all' ? 'indexes' : job.what,
+          sceneId: job.sceneId, force: !!job.force, hint: job.hint, error: job.error, cancelled: job.status === 'cancelled',
+        } : null;
+        // 单次任务结束后，以磁盘检查为准，不保留已失效的卡片进度。
+        state.job = null;
         await refreshStatus();
-        paintAll();
+        if (!failed && job.withExpressions && state.plan === 'core') await checkPortraits();
       } catch (e) {
-        // 后端重启 / 任务被清掉：别卡死在轮询里
+        if (state.pollSeq !== seq) return;
         stopJobPolling();
         state.job = null;
-        paintAll();
+        $('#setupSub').textContent = '正在重新连接下载任务…';
         state.statusTimer = setTimeout(refreshStatus, 1500);
       }
     };
@@ -464,104 +603,230 @@
   }
 
   function stopJobPolling() {
-    if (state.jobTimer) {
-      clearTimeout(state.jobTimer);
-      state.jobTimer = 0;
-    }
+    state.pollSeq = (state.pollSeq || 0) + 1;
+    clearTimeout(state.jobTimer);
   }
 
-  // ------------------------------------------------------------ 操作
-  async function startWhat(what, force) {
-    if (state.locked) return;
+  function planFor(what) {
+    if (DUB.includes(what) || what === 'all') return 'dub';
+    if (what === 'assets') return 'core';
+    return PLANS[what] ? what : (state.plan || 'reading');
+  }
+
+  async function startWhat(what, force = false, sceneId = '') {
+    if (state.locked || running() || !state.status) return;
+    clearTimeout(state.statusTimer);
+    state.plan = planFor(what);
+    state.stopCheck?.();
+    showResult('');
+    const withExpressions = (what === 'core' || what === 'assets') && $('#withExpressions').checked;
+    if (what === 'core' || what === 'assets' || what === 'stage') {
+      state.portraits = null;
+      $('#portraitStatus').textContent = '';
+    }
     state.locked = true;
-    clearTimeout(state.readonlyReset);
-    state.readonlyArmed = 0;
+    state.removeError = null;
+    state.retry = null;
+    paintAll();
     try {
       const r = await api('/api/setup/start', {
-        method: 'POST',
-        body: JSON.stringify({ what: what, force: !!force }),
+        method: 'POST', body: JSON.stringify({ what, force: !!force, ...(sceneId ? {sceneId} : {}),
+          ...(withExpressions ? {withExpressions: true} : {}) }),
       });
       state.job = {
         id: r.jobId, what: r.what || what, force: !!force, status: 'queued', phase: '排队中',
         percent: 0, items: {}, logTail: [],
       };
-      paintAll();
+      state.plan = planFor(state.job.what);
+      $('#setupFiles').open = false;
+      setLog([]);
       startJobPolling();
     } catch (e) {
-      $('#setupNote').textContent = '启动失败：' + e.message;
-      $('#setupNote').classList.add('is-warn');
+      if (what === 'catalog') showResult('未能开始更新目录。' + e.message, true);
+      else state.retry = { what, force, sceneId, error: '启动失败，' + e.message };
     } finally {
       state.locked = false;
+      paintAll();
     }
   }
 
   async function cancelJob() {
-    if (!state.job || !state.job.id) return;
-    $('#btnCancel').disabled = true;
-    $('#btnCancel').textContent = '正在取消…';
+    if (!running() || state.locked) return;
+    if (state.importController) return state.importController.abort();
+    const id = state.job.id;
+    stopJobPolling();
+    state.locked = true;
+    paintChrome();
     try {
-      await api('/api/setup/job/' + encodeURIComponent(state.job.id) + '/cancel', {
+      await api('/api/setup/job/' + encodeURIComponent(id) + '/cancel', {
         method: 'POST', body: '{}',
       });
-      startJobPolling();     // 立刻再拉一次，让「正在取消 → 已取消」更快出现
     } catch (e) {
-      $('#setupNote').textContent = '取消失败：' + e.message;
+      $('#setupNote').textContent = '停止失败，' + e.message;
+    } finally {
+      state.locked = false;
+      startJobPolling();
     }
   }
 
   function onCardAction(key) {
-    if (state.job && (state.job.status === 'queued' || state.job.status === 'running')) return;
-    if (key === 'indexes' && !assetsReady()) return;
-    const base = itemByKey(state.status, key);
-    if (base && base.ready && key === 'assets') {
-      // 检查更新 / 修复：素材重扫 + 索引重建（bootstrap --force，幂等，旧文件不重下）
-      startWhat('all', true);
-      return;
-    }
-    startWhat(key, false);
+    if (key === 'indexes' && !canRead() && !state.status?.reading?.count) return;
+    startWhat(key === 'assets' ? 'core' : key, ready(key) && key !== 'model');
   }
 
-  function enterApp() {
-    location.replace('index.html');
-  }
-
-  function armReadonly() {
-    if (state.readonlyArmed) {
-      enterApp();
-      return;
-    }
-    state.readonlyArmed = 1;
-    paintChrome();
-    clearTimeout(state.readonlyReset);
-    state.readonlyReset = setTimeout(() => {
-      state.readonlyArmed = 0;
-      paintChrome();
-    }, 8000);
-  }
-
-  // ------------------------------------------------------------ 启动
   function bind() {
-    $('#btnAll').addEventListener('click', () => {
-      const failed = state.job && state.job.status === 'failed';
-      if (failed) {
-        startWhat(state.job.what || 'all', state.job.force);
-      } else if (coreReady() && !modelReady()) {
-        startWhat('model', false);          // 只缺配音模型：别把素材重新跑一遍
-      } else {
-        startWhat('all', false);
-      }
+    $('#setupPlans').addEventListener('change', e => {
+      state.plan = e.target.value;
+      window.tsNavigation.remember({ setupPlan: state.plan });
+      state.removeError = null;
+      state.retry = null;
+      paintAll();
     });
-    $('#btnCheck').addEventListener('click', () => startWhat('all', true));
+    $('#checkPortraits').addEventListener('click', checkPortraits);
+    $('#withExpressions').addEventListener('change', paintChrome);
+    $('#importRuntime').addEventListener('click', () => $('#runtimeFile').click());
+    $('#runtimeFile').addEventListener('change', e => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      importRuntime(file);
+    });
+    $('#quarkRuntime').addEventListener('click', () => {
+      const link = state.status.engine.mirror;
+      if (window.terrastory?.openMirror) window.terrastory.openMirror(link);
+      else window.open(link, '_blank', 'noopener,noreferrer');
+    });
+    $('#removeRuntime').addEventListener('click', removeRuntime);
+    $('#goGen').href = 'gen.html' + (location.hash.startsWith('#/gen/') ? location.hash : '');
+    $('#btnAll').addEventListener('click', () => {
+      if (state.retry) return startWhat(state.retry.what, state.retry.force, state.retry.sceneId);
+      if (state.plan === 'core' && $('#withExpressions').checked) return startWhat('core');
+      if ((state.plan === 'reading' && canRead()) || (state.plan === 'core' && ready('assets')))
+        return startWhat('indexes');
+      startWhat(state.plan);
+    });
+    window.catalogUpdates.bind($('#catalogAuto'), refreshCatalogCheck);
+    $('#btnCatalog').addEventListener('click', () => startWhat('catalog'));
+    $('#btnCheck').addEventListener('click', () => {
+      startWhat(state.plan === 'reading' ? 'reading' : 'core', true);
+    });
     $('#btnCancel').addEventListener('click', cancelJob);
-    $('#btnEnter').addEventListener('click', enterApp);
-    $('#btnReadonly').addEventListener('click', armReadonly);
+    $('#btnEnter').addEventListener('click', () => { location.href = 'index.html'; });
+    $('#welcomeBack').addEventListener('click', e => {
+      if (params.get('from') !== 'welcome' || history.length < 2) return;
+      e.preventDefault();
+      history.back();
+    });
+    // 环境 ZIP 传输尚未交给后台时切页会中断。普通下载在后台继续。
+    window.addEventListener('beforeunload', e => {
+      if (!state.importController) return;
+      e.preventDefault();
+      e.returnValue = true;
+    });
     $('#logToggle').addEventListener('click', toggleLog);
   }
 
+  async function welcome() {
+    const start = $('#welcomeCatalog'), note = $('#welcomeStatus');
+    const browse = $('#welcomeBrowse'), manage = $('#welcomeBatch');
+    const info = $('#welcomeInfo'), auto = $('#catalogAuto');
+    manage.href = 'setup.html?from=welcome' + (apiBase() ? '&api=' + encodeURIComponent(apiBase()) : '');
+    window.catalogUpdates.bind(auto);
+    let local = false, snapshot = false, started = 0;
+    function status(text, warning = false) {
+      note.classList.toggle('is-warn', warning);
+      note.textContent = text;
+    }
+    function showCatalog(data) {
+      local = !!data?.canBrowse;
+      snapshot = !local && data?.catalog?.snapshotCount > 0;
+      browse.hidden = !local && !snapshot;
+      auto.parentElement.hidden = browse.hidden;
+      browse.textContent = local ? '进入剧情库' : '浏览内置目录';
+      info.textContent = window.catalogUpdates.describe(data?.catalog, snapshot);
+      info.hidden = !info.textContent;
+      start.textContent = browse.hidden ? '下载目录，挑选故事' : '联网更新目录';
+      start.classList.toggle('is-accent', browse.hidden);
+      if (snapshot) {
+        $('#welcomeIntro').textContent = '直接打开内置目录，先挑一段想读的故事。正文和演出按章联网下载，保存后可离线观看。';
+      }
+      status(browse.hidden ? '首次获取目录需要联网。正文和演出可以之后再下载。' :
+        '联网更新只获取目录，不会下载正文或演出。');
+    }
+    function lock(busy) {
+      start.disabled = busy;
+      browse.disabled = busy;
+    }
+    function enter(hint) {
+      if (hint) {
+        try { sessionStorage.setItem('ts.catalogResult', hint); } catch { /* 无会话存储时仍可进入。 */ }
+      }
+      location.replace('index.html');
+    }
+    browse.onclick = async () => {
+      if (local) return enter();
+      if (!snapshot) return;
+      lock(true);
+      status('正在打开内置目录…');
+      try {
+        await api('/api/setup/catalog-seed', {method: 'POST'});
+        enter();
+      } catch (e) {
+        status(e.message || '未能打开内置目录，请重试或联网更新。', true);
+        lock(false);
+      }
+    };
+    async function update(active) {
+      lock(true);
+      started = Date.now();
+      status('正在连接剧情源…');
+      try {
+        const r = active ? {jobId: active.id} : await api('/api/setup/start', {
+          method: 'POST', body: JSON.stringify({what: 'catalog'}),
+        });
+        if (r.reused && r.what !== 'catalog') { location.replace(manage.href); return; }
+        for (;;) {
+          const job = await api('/api/setup/job/' + encodeURIComponent(r.jobId));
+          if (job.status === 'done') return enter(job.hint || '剧情目录已更新');
+          if (!['running', 'queued'].includes(job.status)) {
+            throw new Error(job.hint || job.error || '没有取到目录，请稍后重试。');
+          }
+          status((job.phase || '正在获取剧情目录') + ' · 已用 ' + elapsed(job, started));
+          await new Promise(resolve => setTimeout(resolve, 650));
+        }
+      } catch (e) {
+        lock(false);
+        start.textContent = '重试下载目录';
+        status((e.message || '未能获取目录。') + (snapshot ? ' 可以先浏览内置目录。' : local ? ' 本地目录仍可用。' : ''), true);
+      }
+    }
+    start.onclick = () => update();
+    try {
+      const data = await api('/api/setup/status?light=1');
+      showCatalog(data);
+      if (data?.running?.what === 'catalog') return update(data.running);
+    } catch {
+      start.classList.add('is-accent');
+      status('暂时无法读取本机目录，请稍后重试。', true);
+    }
+    lock(false);
+  }
+
   async function init() {
+    // 由库内标签进入时先显示导航，不等待磁盘扫描和后端端口。
+    if (fromLibrary && $('#nav')) $('#nav').hidden = false;
+    // 返回选章页时 preload 会重新运行，DOMContentLoaded 可能早于主进程推送端口。
+    // 从同一主进程获取当前地址，避免把首个请求发给 file:///api/…。
+    if (location.protocol === 'file:' && !apiBase() && window.terrastory?.backend?.status) {
+      try {
+        const {base} = await window.terrastory.backend.status();
+        if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(base)) initialBase = base;
+      } catch { /* 页面继续显示本地服务状态和重试入口。 */ }
+    }
+    if ($('#welcome')) { await welcome(); return; }
     buildCards();
     bind();
     await refreshStatus();
+    refreshCatalogCheck();
   }
 
   if (document.readyState === 'loading') {

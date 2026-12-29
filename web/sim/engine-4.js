@@ -334,9 +334,9 @@ const scenario = {
 					support.log(LogType.warn, false, "Data analyze error,use the default char to instead.");
 					i = ps;
 				}
-				if (i > pe - ps) {
+				if (!Number.isInteger(i) || i < 0 || i > pe - ps) {
 					support.log(LogType.warn, false, `The analyze key [${n}:${i}] is out of range,use the default char to instead.`);
-					i = ps;
+					i = 0;
 				}
 				return [n, i + ps];
 			}
@@ -348,14 +348,15 @@ const scenario = {
 					support.log(LogType.warn, false, "Data analyze error,use the default char to instead.");
 					i = 0;
 				}
-				if (i >= link[n].array.length) {
+				if (!Number.isInteger(i) || i < 0 || i >= link[n].array.length) {
 					support.log(LogType.warn, false, `The analyze key [${n}:${i}] is out of range,use the default char to instead.`);
 					i = 0;
 				}
 				return [n, i];
 			}
 			else if (m[2] == '@') {
-				for (let i = 0; i < link[n].array.length; i++) if (link[n].array[i].alias == i) return [n, i];
+				const match = link[n].array.findIndex(v => String(v.alias || "").toLowerCase() === i.toLowerCase());
+				if (match >= 0) return [n, match];
 				support.log(LogType.warn, false, "Data analyze error,use the default char to instead.");
 				return [n, 0];
 			}
@@ -730,7 +731,10 @@ var data = {
 				if(dics[k].toString().indexOf("sound_beta_2") == -1) continue;
 				this.audio[k] = dics[k].replace("sound_beta_2", system.assetUrl + "audio") + ".mp3";
 			}
-			this.audio["btn_click"] = system.sourceUrl + "music/general/g_ui/g_ui_btn_n.mp3";
+			// 保留音频表内的键。未安装可选本地音效时，点选项不发起请求。
+			if (window.__SIM_BUTTON_SOUND__ && !this.audio["btn_click"]) {
+				this.audio["btn_click"] = system.assetUrl + "music/general/g_ui/g_ui_btn_n.mp3";
+			}
 		}
 		obj = document.getElementById("datas_link");
 		if(obj){

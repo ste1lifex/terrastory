@@ -282,15 +282,70 @@
         JQ.prototype.fadeToExit = wrapped;
     }
 
+    /* 选择只属于本次播放。重建时沿用走过的路线，直接拖回选项则留给玩家重选。 */
+    var decisions = new Map(), waitingAt = -1, seekReset = false;
+    function bindDecisions(menu) {
+        menu.addEventListener('click', function (ev) {
+            var op = ev.target.closest('.decision_style');
+            if (waitingAt < 0 || !op || op.parentElement !== menu) return;
+            var line = waitingAt, value = op.getAttribute('d-value');
+            waitingAt = -1;                     /* 引擎的点击处理会同步进入下一道选择 */
+            if (decisions.has(line) && decisions.get(line) !== value) {
+                decisions.forEach(function (_, n) { if (n > line) decisions.delete(n); });
+            }
+            decisions.set(line, value);
+            paintNote();
+        }, true);
+
+        var setting = global.fun_setting;
+        global.fun_setting = function (key) {
+            if (key === 'reset') {
+                waitingAt = -1;
+                if (!seekReset) {
+                    decisions.clear();
+                    if (isReplay()) finishReplay('reset');
+                }
+                /* 引擎 reset 不清理 Predicate 跳过状态，回退可能漏掉前面的选项。 */
+                SYS.decision.mode = false;
+                SYS.decision.select = 1;
+            }
+            return setting.apply(this, arguments);
+        };
+    }
+
+    function onDecision(menu, line) {
+        waitingAt = line;
+        if (!isReplay()) { paintProgress(true); return; }
+        if (line < S.replay.target && decisions.has(line)) {
+            var saved = decisions.get(line);
+            for (var i = 0; i < menu.children.length; i++) {
+                var op = menu.children[i];
+                if (op.getAttribute('d-value') === saved) {
+                    op.click();                 /* 让引擎更新历史、恢复响应和处理分支 */
+                    return;
+                }
+            }
+        }
+        finishReplay('decision');
+    }
+
     /* txt_next：重放时别让引擎「走到底 → 自动 reset」，落点也在这一层兜底 */
     function installNextHook() {
         _txtNext = global.txt_next;
         if (typeof _txtNext !== 'function') return;
+        var menu = byId('sys_decision');
+        if (menu) bindDecisions(menu);
         global.txt_next = function () {
-            if (isReplay()) {
-                if (SYS.txt.index >= SYS.txt.max) { finishReplay('eof'); return; }
+            if (waitingAt >= 0) return;
+            var line = curIndex();
+            if (isReplay() && line >= SYS.txt.max) { finishReplay('eof'); return; }
+            var result = _txtNext.apply(this, arguments);
+            /* 只处理引擎实际挂起的选择，未命中的 Predicate 也会经过 Decision 行。 */
+            if (menu && !SYS.stats.click && SYS.flag.respond > 0 && curIndex() === line + 1 &&
+                /^\[\s*decision\s*\(/i.test(D.txt[line]) && menu.firstElementChild) {
+                onDecision(menu, line);
             }
-            return _txtNext.apply(this, arguments);
+            return result;
         };
     }
 
@@ -434,6 +489,7 @@
         var n = byId('ts_note');
         if (!n) return;
         if (text != null) { n.textContent = text; return; }
+        if (waitingAt >= 0) { n.textContent = '请先选择剧情走向，再继续播放或向前跳转。'; return; }
         if (isReplay()) {
             var r = S.replay;
             n.textContent = '重放中 → 第 ' + r.target + ' 行（' + (r.backward ? '回退重建画面' : '前进') +
@@ -496,6 +552,7 @@
         var max = lineCount();
         if (!max) return false;
         target = clamp(target | 0, 0, max - 1);
+        if (waitingAt >= 0 && target >= waitingAt) { paintProgress(true); return false; }
 
         if (isReplay()) {                    /* 重放中又拖动：直接改落点（不推倒重来） */
             S.replay.target = target;
@@ -509,7 +566,8 @@
         if (autoWasOn) { try { global.fun_auto_stop(); } catch (e) { } }
 
         var from = curIndex();
-        var backward = target < from || max <= 1 || SYS.txt.max === 0;
+        /* 点击重置后直接拖动也要走 pre，清掉上次的回顾和选项记录。 */
+        var backward = target < from || max <= 1 || SYS.txt.max === 0 || !SYS.stats.reset;
         S.replay = {
             on: true, target: target, from: from, backward: backward,
             t0: now(), landed: false, landedLine: null, autoWasOn: autoWasOn
@@ -524,7 +582,8 @@
         /* 2) 画面起点 */
         try {
             if (backward) {
-                global.fun_setting('reset');           /* 清背景/立绘/音乐，index=0, stats.reset=false */
+                seekReset = true;              /* 回退只清画面，不清玩家选过的答案 */
+                try { global.fun_setting('reset'); } finally { seekReset = false; }
                 var box = byId('sys_audio');
                 if (box) box.innerHTML = '';           /* 引擎的淡出是异步的，重放时直接拔掉 */
                 global.fun_setting('pre');             /* 立 max / stats.reset=true / 允许点击 */
@@ -555,11 +614,12 @@
             T.setFake('auto');                   /* txt 计时器到点就 txt_next */
         } catch (e) { warn('进入重放态失败', e && e.message); }
         trace({ ev: 'replay-start', target: R.target, from: R.from, backward: R.backward });
-        try { _txtNext.call(global); } catch (e) { warn('重放首步失败', e && e.message); }
-        /* 兜底：万一引擎某条命令既不建计时器也不回调，1.5s 后强制收尾 */
+        try { global.txt_next(); } catch (e) { warn('重放首步失败', e && e.message); }
+        if (S.replay !== R) return;             /* 首行就是选项或已到片尾 */
+        /* 兜底超时按重放距离计算。回退从第 0 行重建，不能按前后行差估时。 */
         var rid = later(function () {
             if (isReplay() && S.replay === R) { finishReplay('stall'); }
-        }, 1500 + Math.max(0, R.target - R.from) * 20);
+        }, 1500 + Math.max(0, R.target - (R.backward ? 0 : R.from)) * 20);
         R.watchdog = rid;
     }
 
@@ -574,14 +634,20 @@
         try { T.clear('txt'); } catch (e) { }
         try { if (T.isFake && T.isFake('auto')) T.removeFake('auto'); } catch (e) { }
         try { SYS.flag.skip = 0; } catch (e) { }
-        try { SYS.stats.reset = true; SYS.stats.click = true; } catch (e) { }
-        try { T.create('click_block', function () { }, 120); } catch (e) { }
-        try { global.fun_setting('cmd_open'); } catch (e) { }
-        settleVisuals();
-
         var line = R.landedLine == null ? Math.max(0, curIndex() - 1) : R.landedLine;
-        voiceCall('seek', line);                 /* 让配音按落点那句重播/静默 */
-        if (R.autoWasOn) armAutoAfterSeek();
+        if (why === 'decision') {
+            /* 保留 cmd_suspend，选完后由引擎自行恢复点击和自动播放。 */
+            if (R.autoWasOn) SYS.stats.auto = true;
+        } else if (why !== 'reset') {
+            try { SYS.stats.reset = true; SYS.stats.click = true; } catch (e) { }
+            try { T.create('click_block', function () { }, 120); } catch (e) { }
+            try { global.fun_setting('cmd_open'); } catch (e) { }
+        }
+        settleVisuals();
+        if (why !== 'decision' && why !== 'reset') {
+            voiceCall('seek', line);             /* 让配音按落点那句重播/静默 */
+            if (R.autoWasOn) armAutoAfterSeek();
+        }
 
         S.stats.replays++;
         S.stats.replayMs.push(Math.round(now() - R.t0));
@@ -651,7 +717,7 @@
             /* 快进途中排下的 fun_delay(0ms) 回调会在松手之后再推一行 —— 清掉，
              * 然后自己把「可以点击」的状态补回来 */
             cancelBlockTimers();
-            global.fun_setting('cmd_open');
+            if (waitingAt < 0) global.fun_setting('cmd_open');
             T.create('click_block', function () { }, 120);
         } catch (e) { }
         /* 还原配音 + 落点那句重配（快进时关掉的） */

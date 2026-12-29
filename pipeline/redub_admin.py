@@ -202,8 +202,8 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     snapshot()
     env = dict(os.environ)
-    env["HF_MODULES_CACHE"] = "F:/terrastory/_cache/hf_modules"   # 必须是 Windows 路径
-    env["HF_HOME"] = "F:/terrastory/_cache/hf"
+    env["HF_MODULES_CACHE"] = str(ROOT / "_cache" / "hf_modules")   # 必须是 Windows 路径
+    env["HF_HOME"] = str(ROOT / "_cache" / "hf")
     env["PYTHONIOENCODING"] = "utf-8"
 
     LOGDIR.mkdir(exist_ok=True)

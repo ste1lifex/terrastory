@@ -192,7 +192,7 @@
         for (const ch of chapters) {
           S.flat.push({
             id: ch.id, title: ch.title, tag: ch.tag || '', group: g.title,
-            category: c.title, hasAudio: !!ch.hasAudio,
+            category: c.title, hasAudio: !!ch.hasAudio, audioStatus: ch.audioStatus,
           });
         }
       }
@@ -207,7 +207,7 @@
     // 默认展开第一个分类（通常是主线）
     if (!S.openCats.size && S.tree.length) S.openCats.add(S.tree[0].title);
     const withAudio = S.flat.filter((c) => c.hasAudio).length;
-    $('#chapStat').textContent = `已镜像 ${fmt(S.flat.length)} 章 · 已配音 ${fmt(withAudio)} 章`;
+    $('#chapStat').textContent = `已下载 ${fmt(S.flat.length)} 章 · 有配音 ${fmt(withAudio)} 章`;
     $('#navStat').textContent = `DUB · ${S.flat.length} CHAPTERS`;
   }
 
@@ -216,7 +216,9 @@
     b.className = 'tree-chap' + (ch.id === S.sceneId ? ' is-cur' : '') + (extraClass ? ' ' + extraClass : '');
     b.dataset.id = ch.id;
     b.title = `${ch.title} · ${ch.id}`;
-    b.innerHTML = `${esc(ch.title)}${ch.hasAudio ? ' <span class="tid" style="display:inline;color:var(--accent-dim)">已配音</span>' : ''}`
+    const a = ch.audioStatus;
+    const status = a?.total ? (a.count === a.total ? '已配齐' : `部分 ${a.count}/${a.total}`) : '有配音';
+    b.innerHTML = `${esc(ch.title)}${ch.hasAudio ? ` <span class="tid" style="display:inline;color:var(--accent-dim)">${esc(status)}</span>` : ''}`
       + `<span class="tid">${esc(ch.id)}</span>`;
     b.addEventListener('click', () => selectScene(ch.id));
     return b;
@@ -265,6 +267,7 @@
   }
 
   /* ---------------------------------------------------------- 章节面板 */
+  let selection = 0;
   async function selectScene(id, opt) {
     opt = opt || {};
     if (!id) return;
@@ -272,6 +275,7 @@
       toast('正在生成，等这一轮结束再切换章节');
       return;
     }
+    const request = ++selection;
     S.sceneId = id;
     S.mapping = {};
     S.defaults = {};
@@ -281,8 +285,9 @@
     Portrait.hide();
     localStorage.setItem('ts.gen.scene', id);
     if (opt.hash !== false) {
-      try { history.replaceState(null, '', '#/gen/' + encodeURIComponent(id)); } catch { /* file:// */ }
+      try { history.replaceState(history.state, '', '#/gen/' + encodeURIComponent(id)); } catch { /* file:// */ }
     }
+    $('#dubSetup').href = 'setup.html?plan=dub#/gen/' + encodeURIComponent(id);
     markCurrent();
     const panel = $('#panel');
     $('#empty').hidden = true;
@@ -290,6 +295,7 @@
     panel.innerHTML = '<div class="page-empty"><div class="big">…</div><div>正在读取章节与音色…</div></div>';
     try {
       const d = await postJson('/api/cast/' + encodeURIComponent(id), { lang: 'zh' });
+      if (request !== selection) return;
       S.cast = d;
       for (const r of d.speakers) {
         S.mapping[r.speaker] = r.voice;
@@ -298,6 +304,7 @@
       renderPanel();
       document.title = `${d.title} · 配音生成 · 泰拉故事`;
     } catch (e) {
+      if (request !== selection) return;
       panel.innerHTML = `<div class="warn-box backend-fail"><b>读取章节失败</b>：${esc(e.message || e)}`
         + (IS_ELECTRON ? '<button id="retryBackend" class="btn-line" type="button">点此重试</button>' : '')
         + '</div>';
@@ -1195,6 +1202,10 @@
     attachRunningJob();
     $('#resetCast').addEventListener('click', resetCast);
     $('#genBtn').addEventListener('click', startGen);
+    if (S.needModel) {
+      $('#genBtn').textContent = '安装配音组件';
+      $('#genHint').textContent = '先安装缺少的配音组件。已生成的音频可以照常收听。';
+    }
     $('#cancelBtn').addEventListener('click', cancelGen);
     $('#delAudio').addEventListener('click', deleteAudio);
     // 逐行「重配」：事件代理挂在容器上（renderPanel 里没有 box 这个局部变量）
@@ -1205,12 +1216,24 @@
   }
 
   async function reloadHead() {
-    // 生成结束后只刷新头部统计 + 音色分布，保留日志和用户当前选择
+    // 按请求时的章节更新，避免慢请求覆盖新选中的章节。
+    const id = S.sceneId;
     try {
       const d = await postJson('/api/cast/' + encodeURIComponent(S.sceneId), {
         lang: 'zh', cast: currentOverrides(),
       });
+      if (id !== S.sceneId) return;
       S.cast = d;
+      const info = { hasAudio: d.hasAudio, audioStatus: { count: d.audio?.count || 0, total: d.audio?.expectedTotal ?? null } };
+      const entry = S.flat.find(c => c.id === id);
+      if (entry) Object.assign(entry, info);
+      for (const cat of S.tree) for (const g of cat.groups) {
+        const ch = g.chapters.find(c => c.id === id);
+        if (ch) Object.assign(ch, info);
+      }
+      $('#chapStat').textContent = `已镜像 ${fmt(S.flat.length)} 章 · 有配音 ${fmt(S.flat.filter(c => c.hasAudio).length)} 章`;
+      renderList();
+      markCurrent();
       $('#panelHead').innerHTML = headHtml();
       for (const r of d.speakers) {
         if (S.mapping[r.speaker] === undefined) S.mapping[r.speaker] = r.voice;
@@ -1224,7 +1247,7 @@
   function genButtons() {
     const busy = S.busy;
     $('#genBtn').disabled = busy;
-    $('#genBtn').textContent = busy ? '生成中…' : '开始生成';
+    $('#genBtn').textContent = busy ? '生成中…' : S.needModel ? '安装配音组件' : '开始生成';
     $('#cancelBtn').disabled = !busy;
     for (const r of document.querySelectorAll('input[name=genmode], #genLimit, #resetCast')) r.disabled = busy;
     for (const it of S.rows) it.picker.setDisabled(busy);
@@ -1233,6 +1256,7 @@
   /* 只重配一个角色：走 --only-speakers，其余句子原样保留 */
   async function redoSpeaker(speaker, btn) {
     if (S.busy || !S.sceneId || !speaker) return;
+    if (S.needModel) { location.href = 'setup.html?plan=dub' + location.hash; return; }
     const cast = currentOverrides();
     S.busy = true;
     genButtons();
@@ -1276,6 +1300,7 @@
 
   async function startGen() {
     if (S.busy || !S.sceneId) return;
+    if (S.needModel) { location.href = 'setup.html?plan=dub' + location.hash; return; }
     const mode = (document.querySelector('input[name=genmode]:checked') || {}).value || 'fill';
     const limit = Math.max(0, parseInt($('#genLimit').value, 10) || 0);
     const cast = currentOverrides();
@@ -1380,8 +1405,8 @@
     genButtons();
     if (d.status === 'done') {
       $('#progFill').style.width = '100%';
-      $('#progText').textContent = '生成完成';
-      toast('生成完成，已刷新音色分布');
+      $('#progText').textContent = '本次任务完成';
+      toast('本次配音任务完成');
     } else if (d.status === 'cancelled') {
       $('#progText').textContent = '已取消';
       toast('任务已取消');
@@ -1412,16 +1437,26 @@
   }
 
   async function loadCatalog() {
+    const setup = await api('/api/setup/status?light=1').catch(() => null);
+    S.needModel = !setup || setup.dubReady === false || setup.items?.some(item => ['runtime', 'model', 'voices'].includes(item.key) && !item.ready);
+    $('#dubSetup').hidden = !S.needModel;
     try {
       const cat = await api('/api/catalog', { cache: 'no-store' });
       buildTree(cat);
+      $('#chapQ').disabled = !S.flat.length;
+      $('#chapQ').value = history.state?.genFilter || '';
       renderList();
       const wanted = sceneFromHash() || localStorage.getItem('ts.gen.scene');
-      if (wanted && S.flat.some((c) => c.id === wanted)) {
-        if (!sceneFromHash()) {
-          try { history.replaceState(null, '', '#/gen/' + encodeURIComponent(wanted)); } catch { /* noop */ }
-        }
-        selectScene(wanted, { hash: false });
+      if (wanted && S.flat.some(c => c.id === wanted)) {
+        selectScene(wanted, { hash: !sceneFromHash() });
+      } else if (!S.flat.length || sceneFromHash()) {
+        const missing = sceneFromHash();
+        const link = missing ? 'index.html#/read/' + encodeURIComponent(missing) : 'index.html';
+        $('#empty').innerHTML = `<h2>${missing ? '这章还没有下载' : '先选一章故事'}</h2>
+          <div>下载章节正文后，就能在这里选择角色音色、生成本地配音。</div>
+          <a class="btn-fill" href="${esc(link)}">${missing ? '查看章节' : '去目录选章'}</a>`;
+      } else {
+        $('#empty').innerHTML = '<h2>选择要配音的章节</h2><div>从左侧选择已下载的章节，再为角色配置音色。</div>';
       }
     } catch (e) {
       $('#chapStat').textContent = '目录读取失败';
@@ -1436,12 +1471,15 @@
   }
 
   function bindEvents() {
-    $('#chapQ').addEventListener('input', renderList);
+    $('#chapQ').addEventListener('input', () => {
+      window.tsNavigation.remember({ genFilter: $('#chapQ').value });
+      renderList();
+    });
     document.addEventListener('keydown', (e) => {
       const t = e.target;
       const typing = t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA');
       if (e.key === '/' && !typing) { e.preventDefault(); $('#chapQ').focus(); }
-      if (e.key === 'Escape' && t === $('#chapQ')) { $('#chapQ').value = ''; renderList(); }
+      if (e.key === 'Escape' && t === $('#chapQ')) { t.value = ''; t.dispatchEvent(new Event('input')); }
     });
     window.addEventListener('hashchange', () => {
       const id = sceneFromHash();

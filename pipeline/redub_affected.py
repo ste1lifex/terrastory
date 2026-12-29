@@ -251,8 +251,8 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     LOGDIR.mkdir(exist_ok=True)
     env = dict(os.environ)
-    env["HF_MODULES_CACHE"] = "F:/terrastory/_cache/hf_modules"   # Windows 路径，别用 /f/...
-    env["HF_HOME"] = "F:/terrastory/_cache/hf"
+    env["HF_MODULES_CACHE"] = str(ROOT / "_cache" / "hf_modules")   # Windows 路径，别用 /f/...
+    env["HF_HOME"] = str(ROOT / "_cache" / "hf")
     env["PYTHONIOENCODING"] = "utf-8"
     report = json.loads(REPORT.read_text(encoding="utf-8")) if REPORT.is_file() else {}
     report.setdefault("plan", plan)

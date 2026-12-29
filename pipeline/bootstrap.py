@@ -4,6 +4,7 @@
 
     python pipeline/bootstrap.py                  # 全量：library → assets → voices → sim → 索引 → 缩略图
     python pipeline/bootstrap.py --only library,indexes
+    python pipeline/bootstrap.py --only assets,simdata --with-expressions  # 包括全部拆分表情
     python pipeline/bootstrap.py --check          # 只体检：缺什么、各占多大
     python pipeline/bootstrap.py --only thumbs --force     # 强制重做某一步
 
@@ -23,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -37,6 +39,8 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 DATA = ROOT / "data"
 STATE_PATH = DATA / "_bootstrap.json"
 LOG_PATH = DATA / "_bootstrap.log"
@@ -45,8 +49,21 @@ MB = 1024 ** 2
 GB = 1024 ** 3
 STATE_VERSION = 1
 
+# 旧版的完成记录只看目录是否存在，漏掉了不在 CDN 常用目录里的剧情音效。
+_AUDIO_STEPS = {"story", "assets", "simdata"}
+
+
+def _audio_table_digest() -> str | None:
+    try:
+        with (DATA / "story" / "story_variables.json").open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
 # 各块「做完了应该有多大」的量级（只用于磁盘预估和体检的「偏小」提醒，不是硬校验）
 SIZE_HINT = {
+    "reading": 440 * MB,
     "library": 1.16 * GB,
     # 演出引擎要的剧本原文（data/story，约 2000 份 / 62 MB）。它和章节正文是
     # 两套数据，发布链路以前漏了这一步 → 便携包进演出就 `text 404`。
@@ -171,7 +188,8 @@ def _py(rel: str, *args: str) -> list[str]:
 def build_steps(args: argparse.Namespace) -> list[Step]:
     workers = str(max(1, args.workers))
     interval = str(args.interval)
-    return [
+    portraits = ["--with-expressions"] if getattr(args, "with_expressions", False) else []
+    steps = [
         Step(
             name="library",
             title="剧情库（目录 / 章节正文 / 演出数据）",
@@ -201,10 +219,12 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
                 _py("pipeline/fetch_assets.py", "--meta",
                     "--min-interval", interval),
                 _py("pipeline/fetch_assets.py",
-                    "--all-chars", "--batch", "300",
+                    "--all-chars", *portraits, "--batch", "300",
+                    "--require-complete", "--allow-upstream-missing",
                     "--workers", str(min(int(workers), 6)),
                     "--min-interval", interval, "--cooldown", "45"),
                 _py("pipeline/fetch_assets.py", "--all",
+                    "--require-complete", "--allow-upstream-missing",
                     "--workers", str(min(int(workers), 6)),
                     "--min-interval", interval, "--cooldown", "45"),
                 _py("pipeline/fetch_assets.py", "--old-cg"),
@@ -224,6 +244,7 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
                 # 旁白 / NPC 池的三个固定音色（_npc + 两个管理员）不在干员
                 # 语音里：成品放在公共仓 seed，首启下载（包里不许带音频）。
                 _py("pipeline/fetch_reserved_voices.py"),
+                _py("pipeline/build_name_map.py"),
             ],
             keys=["voices", "voices/aliases.json"],
         ),
@@ -263,6 +284,28 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
             note="需要 data/assets/characters 已下完",
         ),
     ]
+
+    if not getattr(args, "text_only", False):
+        # 音色步骤会自行建立映射。纯演出用户没有参考音色时，拼音索引无需生成映射。
+        if not (DATA / "voices" / "aliases.json").exists():
+            pinyin = next(s for s in steps if s.name == "pinyin_index")
+            pinyin.title = "拼音索引"
+            pinyin.cmds = [_py("pipeline/build_pinyin_index.py")]
+            pinyin.keys.remove("voices/name_map.json")
+        return steps
+    # 独立记录，不能让纯文本下载的完成标记跳过后续演出数据下载。
+    text = Step(
+        name="reading", title="下载剧情正文与目录", short="正文",
+        cmds=[_py("pipeline/fetch_library.py", "--what", "reading",
+                  "--workers", str(min(int(workers), 24)))],
+        keys=["library/catalog.json", "library/scene"],
+    )
+    search, pinyin = (next(s for s in steps if s.name == key) for key in ("search_index", "pinyin_index"))
+    # 拼音索引可以直接从剧情标题和发言人建立，无需下载角色表、参考音色。
+    pinyin.title = "拼音索引"
+    pinyin.cmds = [_py("pipeline/build_pinyin_index.py")]
+    pinyin.keys.remove("voices/name_map.json")
+    return [text, search, pinyin]
 
 
 ALIASES = {
@@ -305,8 +348,8 @@ def probe_step(step: Step) -> dict:
     for rel in step.keys:
         p = DATA / rel
         ok = p.exists() and (p.is_dir() or p.stat().st_size > 0)
-        info["keys"].append({"path": rel, "ok": ok,
-                             "files": dir_stat(p)[0], "bytes": dir_stat(p)[1]})
+        files, size = dir_stat(p)
+        info["keys"].append({"path": rel, "ok": ok, "files": files, "bytes": size})
         if not ok:
             info["missing"].append(rel)
     # 体积按「步骤自己的目录」来算，而不是把 keys 加起来（会重复算/漏算）
@@ -322,6 +365,7 @@ def probe_step(step: Step) -> dict:
 def step_roots(name: str) -> list[str]:
     """每步的「体积口径」——只算这步真正新增的东西，避免重复累计。"""
     return {
+        "reading": ["library/scene", "library/catalog.json"],
         "library": ["library"],
         "story": ["story"],
         "assets": ["assets"],
@@ -360,6 +404,36 @@ def measure(step: Step) -> dict:
         info["extra"].append(
             f"{count_glob(DATA / 'thumbs', '*.webp')} 张缩略图")
     return info
+
+
+def _with_expressions(step: Step) -> bool:
+    return step.name == "assets" and any("--with-expressions" in cmd for cmd in step.cmds)
+
+
+def _portrait_check() -> dict[str, tuple[int, int]]:
+    """只在显式 --check 时逐张核验，复用下载器的本地缓存查找顺序。"""
+    from pipeline import fetch_assets
+
+    assets = DATA / "assets"
+    try:
+        meta = json.loads((assets / "character.json").read_text("utf-8"))
+        if not isinstance(meta, dict) or not meta:
+            return {}
+        needs = fetch_assets.all_characters(meta, with_expressions=True)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+    counts = fetch_assets.portrait_stats(needs, assets=assets)
+    return {cat: (r["available"], r["required"]) for cat, r in counts.items()}
+
+
+def remaining_bytes(step: Step, info: dict) -> int:
+    """续传和修复只估算尚缺的资源。重建索引仍需为新文件留空间。"""
+    size = SIZE_HINT.get(step.name, 0)
+    if _with_expressions(step):
+        size += 0.4 * GB  # 量级预估，仅全量拆分表情模式计入
+    if step.name in ("reading", "library", "story", "assets", "voices"):
+        size -= info["bytes"]
+    return max(0, int(size))
 
 
 def meta_of(name: str) -> dict:
@@ -417,6 +491,17 @@ def cmd_check(steps: list[Step], state: dict) -> int:
         total_bytes += info["bytes"]
         total_files += info["files"]
         st = health_of(step, info)
+        if step.name == "assets":
+            portraits = _portrait_check()
+            if portraits:
+                bodies, total = portraits["character"]
+                faces, all_faces = portraits["expression"]
+                info["extra"].append(f"立绘 {bodies}/{total}，表情 {faces}/{all_faces}")
+                if st == "ok" and (bodies < total or (_with_expressions(step) and faces < all_faces)):
+                    st = "short"
+            elif st == "ok":
+                st = "short"
+                info["extra"].append("无法核对角色表")
         rec = records.get(step.name) or {}
         if st == "missing":
             label = "❌ 缺失"
@@ -463,7 +548,8 @@ def cmd_check(steps: list[Step], state: dict) -> int:
     if bad:
         names = ",".join(s.name for s in bad)
         print("结论：还缺素材。补齐请跑：")
-        print(f"  python pipeline/bootstrap.py --only {names}")
+        extra = " --with-expressions" if any(_with_expressions(s) for s in bad) else ""
+        print(f"  python pipeline/bootstrap.py --only {names}{extra} --force")
         print("（断网/关窗口都没关系，重跑会接着下；详情看 data/_bootstrap.log）")
         return 2
     print("结论：素材齐全，可以直接用。")
@@ -478,6 +564,7 @@ class Runner:
         self.args = args
         self.log_fh = None
         self.started = time.time()
+        self.updated_assets = False
 
     # ---- 输出 ----
     def echo(self, line: str = "") -> None:
@@ -539,6 +626,14 @@ class Runner:
         rec = state.get("steps", {}).get(step.name) or {}
         if not rec.get("done"):
             return False, "没记录"
+        if _with_expressions(step) and not rec.get("with_expressions"):
+            return False, "需要补齐拆分表情"
+        if step.name == "simdata" and self.updated_assets:
+            return False, "本次补充了素材，需刷新演出索引"
+        if step.name in _AUDIO_STEPS:
+            digest = _audio_table_digest()
+            if not digest or rec.get("story_audio_sha256") != digest:
+                return False, "需要按剧本音频变量表重新核对"
         info = probe_step(step)
         if info["missing"]:
             return False, f"重做（产物被删了：{info['missing'][0]}）"
@@ -554,9 +649,7 @@ class Runner:
         self.header(step, i, n)
         before = measure(step)
         free = disk_free(ROOT)
-        need = SIZE_HINT.get(step.name, 0)
-        if step.name == "simdata":
-            need = 16 * MB
+        need = remaining_bytes(step, before)
         if free >= 0 and free < need * 0.5 + 200 * MB:
             self.echo(f"  !! 磁盘快满了：这一步大约还要 {human(need)}，"
                       f"现在只剩 {human(free)}。")
@@ -605,6 +698,19 @@ class Runner:
             "commands": [" ".join([Path(c[0]).name] + c[1:]) for c in step.cmds],
             "warnings": [],
         }
+        if step.name in _AUDIO_STEPS:
+            rec["story_audio_sha256"] = _audio_table_digest()
+        if step.name in ("assets", "simdata"):
+            self.updated_assets = step.name == "assets"
+        if _with_expressions(step):
+            try:
+                report = json.loads((DATA / "assets" / "coverage_characters.json").read_text("utf-8"))
+                rec["with_expressions"] = (report.get("with_expressions") is True
+                                           and not report["per_category"].get("expression", {}).get("missing"))
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                rec["with_expressions"] = False
+            if not rec["with_expressions"]:
+                rec["warnings"].append("部分表情尚未补齐，暂用原立绘。重跑可续传。")
         if after["bytes"] < SIZE_HINT.get(step.name, 0) * 0.4 and step.name in (
                 "library", "story", "assets", "voices", "thumbs"):
             rec["warnings"].append(
@@ -643,11 +749,9 @@ class Runner:
         # 事前一次性算清楚「还差多少」，不够就别开始
         need = 0
         for s in steps:
-            rec = state.get("steps", {}).get(s.name) or {}
-            if rec.get("done") and not probe_step(s)["missing"] \
-                    and s.name not in self.args.force_steps:
+            if s.name not in self.args.force_steps and self.step_done_already(s, state)[0]:
                 continue
-            need += SIZE_HINT.get(s.name, 0)
+            need += remaining_bytes(s, measure(s))
         free = disk_free(ROOT)
         if free >= 0 and need and free < need * 0.9:
             self.echo()
@@ -690,6 +794,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default="", metavar="A,B",
                     help="只跑这几步（逗号分隔；别名 indexes / sim / thumb / all）")
     ap.add_argument("--check", action="store_true", help="只体检，不下载")
+    ap.add_argument("--with-expressions", action="store_true", help="全量素材额外下载或核验所有拆分表情")
+    ap.add_argument("--text-only", action="store_true", help="只准备剧情正文和搜索，不下载演出或音色")
     ap.add_argument("--force", nargs="*", default=[], metavar="STEP",
                     help="强制重做（不带值 = 全部重做）")
     ap.add_argument("--workers", type=int, default=8,

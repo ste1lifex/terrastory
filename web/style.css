@@ -141,9 +141,10 @@ body:not(.view-boot) .boot { opacity: 0; visibility: hidden; }
   top: 0; left: 0; right: 0;
   z-index: 40;
   height: var(--nav-h);
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto minmax(0,1fr);
   align-items: center;
-  justify-content: space-between;
+  white-space: nowrap;
   padding: 0 clamp(24px, 4.4vw, 68px);
   background: linear-gradient(180deg, rgba(15, 15, 16, .94) 0%, rgba(15, 15, 16, .62) 62%, rgba(15, 15, 16, 0) 100%);
   transition: background .5s var(--ease), border-color .5s;
@@ -157,7 +158,7 @@ body:not(.view-boot) .boot { opacity: 0; visibility: hidden; }
 }
 body.view-play .nav { display: none; }
 
-.brand { display: flex; align-items: baseline; gap: 14px; }
+.brand { display: flex; align-items: baseline; gap: 14px; justify-self: start; }
 .brand-mark { font-size: 17px; letter-spacing: .34em; text-indent: .34em; }
 .brand-sub { font-family: var(--latin); font-size: 9px; letter-spacing: .38em; color: var(--accent-dim); text-transform: uppercase; }
 .brand:hover .brand-mark { color: #fff; }
@@ -187,9 +188,27 @@ body.view-play .nav { display: none; }
 .nav-links a.is-active::after { transform: scaleX(1); }
 .nav-links a.is-active { color: var(--accent-hi); }
 
-.nav-side { display: flex; align-items: center; gap: 16px; }
+.nav-links a.has-update::before {
+  content: ""; position: absolute; right: -7px; top: 4px;
+  width: 5px; height: 5px; background: var(--accent-hi); border-radius: 50%;
+}
+.nav-stat .has-update { font: 12px/1.6 sans-serif; letter-spacing: .1em; color: var(--accent-hi); }
+.reader-meta .reader-fallback { color: var(--accent-hi); }
+.nav-side { display: flex; align-items: center; justify-self: end; gap: 16px; }
 .nav-stat { font-family: var(--latin); font-size: 10px; letter-spacing: .26em; color: var(--muted-2); }
 .nav-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+@media (max-width: 900px) {
+  .nav { display: flex; justify-content: space-between; gap: 18px; }
+  .nav :is(.brand-sub,.nav-side) { display: none; }
+  .nav-links { overflow-x: auto; gap: 16px; padding-right: 9px; }
+  .nav-links a { letter-spacing: .14em; text-indent: 0; }
+}
+@media (max-width: 520px) {
+  .nav { padding: 0 14px; }
+  .nav .brand { display: none; }
+  .nav-links { width: 100%; gap: 9px; justify-content: space-between; }
+  .nav-links a { letter-spacing: 0; }
+}
 
 /* ============================================================
    目录页 · HERO
@@ -561,6 +580,22 @@ body.view-play .nav { display: none; }
 
 .reader-main { min-width: 0; padding: clamp(38px, 5.6vw, 82px) clamp(26px, 4.6vw, 76px) 170px; }
 .reader-inner { max-width: 960px; margin: 0 auto; }
+.reader-review {
+  position: sticky; top: var(--nav-h); z-index: 12;
+  max-width: 960px; margin: 0 auto 22px; padding: 10px 16px;
+  display: flex; align-items: center; gap: 14px;
+  border: 1px solid #83def43b; background: #12232bef;
+  backdrop-filter: blur(12px); font: 13px/1.5 "Microsoft YaHei UI", sans-serif;
+}
+.reader-review strong, .reader-review a:hover { color: var(--accent-hi); }
+.reader-review span { color: var(--text-dim); }
+.reader-review a { margin-left: auto; }
+.reader-review button { padding: 6px 12px; background: #83def4; color: #07161f; font-weight: 600; }
+.reader-review button:hover { background: #bbf0ff; }
+@media (max-width: 680px) {
+  .reader-review { padding: 9px; gap: 10px; flex-wrap: wrap; }
+  .reader-review span { display: none; }
+}
 
 .crumbs { display: flex; align-items: center; gap: 12px; font-size: 9.5px; letter-spacing: .34em; color: var(--accent-dim); }
 .crumbs span.sep { width: 20px; height: 1px; background: var(--hair-2); }
@@ -630,6 +665,7 @@ body.view-play .nav { display: none; }
 .line-speaker::after { content: ""; }
 .line.narr .line-speaker { color: var(--muted-2); letter-spacing: .28em; }
 
+
 .line-audio {
   width: 17px; height: 17px;
   display: grid; place-items: center;
@@ -654,6 +690,7 @@ body.view-play .nav { display: none; }
 .line.narr .line-text { color: rgba(233, 231, 226, .62); }
 .line.is-active .line-text { color: #f4f1ea; }
 
+.reader-art { width: 100%; max-height: 380px; object-fit: contain; margin: 0 0 16px; grid-column: 1 / -1; }
 .line-body.is-dual { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 38px; }
 .line-body.is-dual .line-text.alt {
   border-left: 1px solid var(--hair);
@@ -671,6 +708,7 @@ body.view-play .nav { display: none; }
 .line.choice { cursor: pointer; }
 .choice-list { display: grid; gap: 8px; margin-top: 4px; }
 .choice-opt {
+  background: transparent; text-align: left; cursor: pointer; white-space: pre-line;
   display: flex; align-items: center; gap: 12px;
   border: 1px solid var(--hair-2);
   padding: 11px 16px;
@@ -1078,13 +1116,9 @@ body.view-play .nav { display: none; }
 .sheet-alt:hover { color: var(--ak-accent); border-color: var(--ak-accent-muted); background: var(--ak-accent-subtle); }
 
 /* ============================================================
-   演出章节列表（#/play）—— 沿用 --ak-* 设计令牌：直角 / 深色 / 青色强调
-   结构复用目录页的 .hero / .cat / .mini，只有「章节行」是新东西
+   演出可播放章节与分组，布局与题图见 shelf.css
    ============================================================ */
 body.view-playlist { overflow-y: auto; }
-body.view-playlist .hero { min-height: 58vh; }
-body.view-playlist .hero-title { color: var(--ak-fg); }
-
 .pl-groups { margin-top: 22px; }
 .pl-group { padding: 16px 0 10px; border-bottom: 1px solid var(--ak-border-subtle); }
 .pl-group:last-child { border-bottom: 0; }

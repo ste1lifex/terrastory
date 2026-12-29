@@ -6,7 +6,7 @@
 东西；模型则根本没有下载入口。现在 Electron 启动后先问这里：
 
     GET  /api/setup/status              → 每块就绪没有、占多大、磁盘还剩多少
-    POST /api/setup/start               → 起一个后台任务（assets / model / indexes / all）
+    POST /api/setup/start               → 阅读、演出、配音或单独下载 runtime / model / voices
     GET  /api/setup/job/{id}            → 任务进度（百分比 / 速度 / 当前步骤 / 日志尾巴）
     POST /api/setup/job/{id}/cancel     → 杀整棵子进程树
 
@@ -37,7 +37,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config
+from . import config, engines, runtime_install, catalog_updates
 
 GB = 1024 ** 3
 MB = 1024 ** 2
@@ -47,19 +47,23 @@ MB = 1024 ** 2
 #   library 1.11 + assets 6.53 + story 0.06 + voices 0.11 + sim 0.004
 # 旧口径 11 GB 把开发机 data/voices/.cache 里的 faster-whisper 模型（2.9 GB）
 # 也算成「用户的参考音色」，于是首启进度永远停在 70% 左右。
-EST_ASSETS = 8.2 * GB
-EST_MODEL = int(8.3 * GB)          # GLM-TTS 权重约 8.3 GB（+ 代码几十 MB）
+EST_READING = 440 * MB  # 正文约 418 MB，另有目录和下载记录
+EST_ASSETS = int(8.25 * GB)
+EST_VOICES = int(0.20 * GB)
 EST_INDEXES = 30 * MB
 
 ROOT = config.ROOT
 BOOTSTRAP = ROOT / "pipeline" / "bootstrap.py"
-FETCH_MODEL = ROOT / "pipeline" / "fetch_model.py"
 
 # 步骤定义：顺序 = 「全部开始」的执行顺序
-STEP_KEYS = ("assets", "indexes", "model")
+DUB_KEYS = ("runtime", "model", "voices")
+STEP_KEYS = ("assets", "indexes", *DUB_KEYS)
 STEP_TITLES = {
+    "catalog": "剧情目录", "chapter": "本章正文", "book": "整部正文", "stage": "本章演出",
+    "reading": "剧情正文",
     "assets": "剧情与美术素材",
     "indexes": "索引",
+    "runtime": "配音运行环境", "voices": "参考音色", "dub": "本地配音",
     "model": "配音模型",
 }
 
@@ -71,7 +75,7 @@ _NET_PAT = re.compile(
     r"urlopen error|Connection aborted|网络)",
     re.I,
 )
-_DISK_PAT = re.compile(r"(No space left|磁盘|Errno 28|ENOSPC|空间不足)", re.I)
+_DISK_PAT = re.compile(r"(No space left|磁盘(?:空间不够|快满|已满)|Errno 28|ENOSPC|空间不足)", re.I)
 _MISSING_DEP_PAT = re.compile(
     r"(ModuleNotFoundError|ImportError|No module named|DLL load failed)", re.I
 )
@@ -123,24 +127,34 @@ def disk_free(path: Path) -> int:
 
 # ---------------------------------------------------------------- 路径 / 就绪判断
 def assets_bytes() -> int:
-    """和 bootstrap 的口径一致：library + story + assets + voices + sim。
-
-    ``data/voices/.cache`` 不算：里面是 charword_table / faster-whisper 之类
-    的中间物（开发机上能到 2.9 GB），不是用户下载的参考音色。
-    """
+    """演出与正文资源，不含可选配音组件。"""
     return (
         dir_bytes(config.LIBRARY)
         + dir_bytes(config.DATA / "story")
         + dir_bytes(config.DATA / "assets")
-        + dir_bytes(config.VOICES, skip_top=(".cache",))
         + dir_bytes(config.DATA / "sim")
     )
 
 
-def assets_ready() -> bool:
-    """剧情库 + 立绘/背景/音频 + 参考音色，且总体积到量。
+def reading_info() -> dict:
+    """按目录逐一核对正文。下载中途只有分片、无已发布目录时不能进入。"""
+    from . import library
+    files = library.scene_sizes()
+    catalog = config.LIBRARY / "catalog.json"
+    try:
+        ids = [row["id"] for row in library.catalog_rows()]
+    except (OSError, ValueError, RecursionError):
+        ids = []
+    count = sum(bool(files.get(sid)) for sid in ids)
+    return {"key": "reading", "title": STEP_TITLES["reading"], "count": count,
+            "total": len(ids), "ready": bool(ids and count == len(ids)),
+            "bytes": sum(files.values()) + dir_bytes(catalog), "estBytes": EST_READING}
 
-    只卡关键产物 + 体积下限（约 6.6 GB），不要求每个文件都在 —— 否则用户
+
+def assets_ready(*, measured: int | None = None, light: bool = False, allow_pending: bool = False) -> bool:
+    """剧情库 + 立绘/背景/音频，且总体积到量。
+
+    只卡关键产物 + 体积下限（约 5 GB），不要求每个文件都在 —— 否则用户
     手动补过一部分 data/ 也会被判「没准备好」。真正的完整性由 bootstrap 的
     幂等抓取负责（点「继续下载」会补齐）。
     """
@@ -149,15 +163,6 @@ def assets_ready() -> bool:
         return False
     if count_files(config.SCENE, "*.json") < 1:
         return False
-    if count_files(config.VOICES, "*.wav") < 10:
-        return False
-    # 旁白 / NPC 池的固定音色（首启从公共仓 seed 下载）。缺了配音会退到
-    # 「随便一个干员音色」的兜底，旁白和 NPC 的听感都不对。
-    for vid in ("_npc", "end_admin_f", "end_admin_m"):
-        if not (config.VOICES / f"{vid}.wav").is_file():
-            return False
-        if not (config.VOICES / f"{vid}.txt").is_file():
-            return False
     if count_files(config.DATA / "assets" / "characters", "*") < 1:
         return False
     if count_files(config.DATA / "assets" / "background", "*") < 1:
@@ -165,13 +170,57 @@ def assets_ready() -> bool:
     # 演出剧本（data/story）是「演出回放」的必需品：章节正文和演出脚本是两套
     # 数据，缺了就会点演出直接 text 404。按「本地章节数」的 90% 卡下限 ——
     # 上游个别章节确实没有剧本（实测 6 份），不能要求 1:1。
-    scenes = count_files(config.SCENE, "*.json")
+    # 档案、模组和 is_* 静态记录没有独立的模拟器剧本。
+    scenes = count_files(config.SCENE, "ak_*.json")
     if scenes:
         story = (sum(1 for _ in (config.DATA / "story").rglob("*.txt"))
                  if (config.DATA / "story").is_dir() else 0)
         if story < scenes * 0.9:
             return False
-    return assets_bytes() >= int(EST_ASSETS * 0.6)
+        from . import library
+        if library.has_unfinished_media(allow_pending=allow_pending):
+            return False
+    # 启动时只核对关键目录，详细体积留给准备页，避免逐个 stat 数万份素材。
+    return light or (assets_bytes() if measured is None else measured) >= int(EST_ASSETS * 0.6)
+
+
+def portrait_coverage(scene_id: str = "") -> dict:
+    """按当前文件核对，不接受旧版覆盖率里的“只下了底图”作为完整演出。"""
+    from pipeline import fetch_assets, fetch_story_text
+
+    if scene_id and not re.fullmatch(r"ak_[A-Za-z0-9_-]+", scene_id):
+        raise ValueError("请选择有演出的章节")
+    try:
+        catalog = config.DATA / "assets/character.json"
+        if any(p.is_symlink() or p.is_junction() for p in (catalog, catalog.parent)):
+            raise ValueError
+        if not catalog or not 0 < catalog.stat().st_size <= 16 * MB:
+            raise ValueError
+        meta = json.loads(catalog.read_bytes())
+        if not isinstance(meta, dict) or not meta:
+            raise ValueError
+        if scene_id:
+            asset = fetch_assets.scene_asset(scene_id)
+            if not asset or not fetch_story_text.script_asset(asset):
+                raise ValueError
+            # 只核对立绘，不触发声音变量、CDN 索引或其它网络请求。
+            script = (config.DATA / "story" / f"{asset}.txt").read_text(encoding="utf-8")
+            refs = fetch_assets.Refs(character=fetch_assets.parse_script(script).character)
+            resolver = fetch_assets.Resolver(meta, fetch_assets.Indexes(None))
+            needs = fetch_assets.build_needs(refs, resolver)
+        else:
+            needs = fetch_assets.all_characters(meta, with_expressions=True)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise ValueError("请先补齐本章演出和角色资料" if scene_id else "请先下载或修复演出素材中的角色资料") from None
+
+    return fetch_assets.portrait_stats(needs, assets=config.DATA / "assets")
+
+
+def voices_ready() -> bool:
+    return (count_files(config.VOICES, "*.wav") >= 10
+            and (config.VOICES / "name_map.json").is_file()
+            and all((config.VOICES / (vid + ext)).is_file()
+                    for vid in ("_npc", "end_admin_f", "end_admin_m") for ext in (".wav", ".txt")))
 
 
 def indexes_bytes() -> int:
@@ -191,107 +240,23 @@ def indexes_ready() -> bool:
     )
 
 
-def model_paths() -> tuple[Path, Path, Path]:
-    """(home, weights, code)。复用 config 的 GLM_HOME/GLM_CODE/GLM_WEIGHTS 逻辑。
-
-    - 打包版：build_pack 把 config.COMMUTING 改写成 ``<包根>/_extra``，
-      于是 config.GLM_HOME == ``<包根>/_extra/glm`` —— 正是下载目标。
-    - 源码版：config.GLM_HOME 指向开发机的 overnight_tts（本机已有模型，
-      不该再下第二份 8.3 GB）；若该目录不存在（全新机器），退回
-      ``config.COMMUTING/glm``，与打包版同构。
-    - ``TERRASTORY_GLM_HOME`` 可覆盖（测试 / 自定义安装位置用）。
-    """
-    env = os.environ.get("TERRASTORY_GLM_HOME")
-    if env:
-        home = Path(env)
-    else:
-        home = config.GLM_HOME
-        if not home.exists():
-            home = config.COMMUTING / "glm"
-    return home, home / "weights" / "glm_tts", home / "code_glm"
-
-
-# GLM-TTS 权重仓库（ModelScope 国内优先 / HuggingFace 及镜像回退）。
-# 两个源的文件树是一样的：llm/ flow/ speech_tokenizer/ vocos2d/ hift/ vq32k-phoneme-tokenizer/
-MODEL_SOURCES = (
-    {
-        "name": "ModelScope",
-        "kind": "modelscope",
-        "repo": "ZhipuAI/GLM-TTS",
-        "filesApi": "https://modelscope.cn/api/v1/models/ZhipuAI/GLM-TTS/repo/files?Revision=master&Recursive=true",
-        "fileUrl": "https://modelscope.cn/api/v1/models/ZhipuAI/GLM-TTS/repo?Revision=master&FilePath={path}",
-        "homepage": "https://modelscope.cn/models/ZhipuAI/GLM-TTS",
-    },
-    {
-        "name": "HuggingFace",
-        "kind": "huggingface",
-        "repo": "zai-org/GLM-TTS",
-        "filesApi": "https://huggingface.co/api/models/zai-org/GLM-TTS/tree/main?recursive=true",
-        "fileUrl": "https://huggingface.co/zai-org/GLM-TTS/resolve/main/{path}",
-        "homepage": "https://huggingface.co/zai-org/GLM-TTS",
-    },
-    {
-        "name": "HuggingFace 镜像",
-        "kind": "huggingface",
-        "repo": "zai-org/GLM-TTS",
-        "filesApi": "https://hf-mirror.com/api/models/zai-org/GLM-TTS/tree/main?recursive=true",
-        "fileUrl": "https://hf-mirror.com/zai-org/GLM-TTS/resolve/main/{path}",
-        "homepage": "https://hf-mirror.com/zai-org/GLM-TTS",
-    },
-)
-
-# 权重就绪判据：关键文件在 + 总体积 ≥ 7.5 GiB（远端约 8.28 GiB；留一点余量，
-# 允许上游重新上传 / 量化版本替换）。
-WEIGHT_KEYS = (
-    "flow/flow.pt",
-    "flow/config.yaml",
-    "llm/model.safetensors.index.json",
-    "llm/model-00001-of-00002.safetensors",
-    "llm/model-00002-of-00002.safetensors",
-    "speech_tokenizer/model.safetensors",
-    "vocos2d/generator_jit.ckpt",
-    "vq32k-phoneme-tokenizer/tokenizer.model",
-)
-
-
-def weights_ready(weights: Path) -> bool:
-    if not weights.is_dir():
-        return False
-    for rel in WEIGHT_KEYS:
-        p = weights / rel
-        if not p.is_file() or p.stat().st_size <= 0:
-            return False
-    return dir_bytes(weights) >= int(7.5 * GB)
-
-
-def code_ready(code: Path) -> bool:
-    return (
-        (code / "glmtts_inference.py").is_file()
-        and (code / "utils").is_dir()
-        and (code / "ckpt").exists()
-    )
-
-
 def model_bytes() -> int:
-    _home, weights, code = model_paths()
-    # code_glm/ckpt 是指向 weights 的 junction，不能重复累计
-    return dir_bytes(weights) + dir_bytes(code, skip_top=("ckpt",))
+    return engines.ACTIVE.model.size()
 
 
 def model_ready() -> bool:
-    _home, weights, code = model_paths()
-    return weights_ready(weights) and code_ready(code)
+    return engines.ACTIVE.model.ready()
 
 
 # ---------------------------------------------------------------- 状态（带缓存）
 _STATUS_TTL = 4.0
-_status_cache: dict = {"at": 0.0, "data": None}
+_status_cache: dict = {"at": 0.0, "data": None, "generation": 0}
 _status_lock = threading.Lock()
 
 
 def invalidate_status() -> None:
-    _status_cache["at"] = 0.0
-    _status_cache["data"] = None
+    with _status_lock:
+        _status_cache.update(at=0.0, data=None, generation=_status_cache["generation"] + 1)
 
 
 def _item(key: str, title: str, ready: bool, nbytes: int, est: int,
@@ -310,22 +275,45 @@ def _item(key: str, title: str, ready: bool, nbytes: int, est: int,
 
 
 def _build(light: bool = False) -> dict:
-    a_ready, i_ready, m_ready = assets_ready(), indexes_ready(), model_ready()
+    reading = reading_info()
+    size = 0 if light else assets_bytes()
+    a_ready = reading["ready"] and assets_ready(measured=size, light=light)
+    i_ready, m_ready = indexes_ready(), model_ready()
+    engine = engines.ACTIVE
+    managed = engine.installed()
+    runtime = engine.python() is not None
+    manifest = engine.manifest()
+    compressed, installed = runtime_install.sizes(manifest)
+    voices = voices_ready()
+    dub_ready = runtime and m_ready and voices
     items = [
-        _item("assets", "剧情与美术素材", a_ready, 0 if light else assets_bytes(), EST_ASSETS),
+        _item("assets", "剧情与演出素材", a_ready, size, EST_ASSETS),
         _item("indexes", "索引", i_ready, 0 if light else indexes_bytes(), EST_INDEXES),
-        _item("model", "配音模型", m_ready, 0 if light else model_bytes(), EST_MODEL,
+        _item("runtime", "配音运行环境", runtime, installed if managed else 0, compressed,
+              optional=True, note=engine.title),
+        _item("voices", "参考音色", voices, 0 if light else dir_bytes(config.VOICES, skip_top=(".cache",)),
+              EST_VOICES, optional=True),
+        _item("model", "配音模型", m_ready, 0 if light else model_bytes(), engines.ACTIVE.model.estimate, optional=True,
               note="用于「生成」页；没有它时阅读 / 演出照常，但生成配音不可用"),
     ]
     return {
-        "ready": bool(a_ready and i_ready and m_ready),
+        "ready": bool(a_ready and i_ready),
+        "dubReady": dub_ready,
+        "engine": {"key": engine.key, "title": engine.title, "managed": managed,
+                   "installedBytes": installed, "downloadBytes": compressed,
+                   "version": (manifest or {}).get("version", ""),
+                   "mirror": (manifest or {}).get("mirror", "")},
+        "reading": reading,
+        "canRead": reading["ready"],
+        "canBrowse": bool(reading["total"]),
+        "catalog": catalog_updates.info(),
         "items": items,
         "disk": {
             "free": disk_free(config.ROOT),
             "total": _disk_total(),
         },
         "coreRequired": ["assets", "indexes"],
-        "required": ["assets", "indexes", "model"],
+        "required": ["assets", "indexes"],
         "running": None,
     }
 
@@ -341,18 +329,19 @@ def status(light: bool = False) -> dict:
         out = _build(light=True)
         out["running"] = _running_summary()
         return out
-    now = time.time()
-    with _status_lock:
-        cached = _status_cache["data"]
-        if cached is not None and now - _status_cache["at"] < _STATUS_TTL:
-            out = dict(cached)
-            out["running"] = _running_summary()
-            return out
-
-    data = _build(light=False)
-    with _status_lock:
-        _status_cache["at"] = now
-        _status_cache["data"] = data
+    # 磁盘扫描可能与下载完成重叠。旧扫描结束时不能把已失效的快照写回缓存。
+    for _ in range(2):
+        now = time.monotonic()
+        with _status_lock:
+            generation = _status_cache["generation"]
+            data = _status_cache["data"]
+            if data is not None and now - _status_cache["at"] < _STATUS_TTL:
+                break
+        data = _build(light=False)
+        with _status_lock:
+            if generation == _status_cache["generation"]:
+                _status_cache.update(at=now, data=data)
+                break
     out = dict(data)
     out["running"] = _running_summary()
     return out
@@ -387,10 +376,19 @@ def _overall_percent(job: Job, key: str, item_percent: float) -> float:
 
 
 class Job:
-    def __init__(self, what: str, force: bool = False) -> None:
+    def __init__(self, what: str, force: bool = False, scene_id: str = "", *, with_expressions: bool = False) -> None:
         self.id = uuid.uuid4().hex[:12]
+        self.archive = None
+        self.imported = False
         self.what = what
+        self.scene_id = scene_id
+        self.selection: list[str] = []
+        self.label = STEP_TITLES.get(what, "")
+        if what in ("chapter", "book", "stage"):
+            self.selection, name = _selection(what, scene_id)
+            self.label += " · " + name
         self.force = bool(force)
+        self.with_expressions = bool(with_expressions and what in ("core", "assets", "all"))
         self.status = "queued"      # queued | running | done | failed | cancelled | partial
         self.phase = "排队中"
         self.percent = 0.0
@@ -468,8 +466,9 @@ class Job:
         with self._lock:
             out = {
                 "id": self.id,
-                "what": self.what,
-                "force": self.force,
+                "what": self.what, "imported": self.imported,
+                "sceneId": self.scene_id, "label": self.label,
+                "force": self.force, "withExpressions": self.with_expressions,
                 "status": self.status,
                 "phase": self.phase,
                 "percent": round(self.percent, 1),
@@ -491,12 +490,64 @@ _JOBS_LOCK = threading.Lock()
 _ACTIVE: Job | None = None
 
 
+def _selection(what: str, scene_id: str) -> tuple[list[str], str]:
+    from . import library
+    if not isinstance(scene_id, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", scene_id):
+        raise ValueError("请先选择本地目录中的章节")
+    try:
+        entry = library.entry(scene_id)
+    except (OSError, ValueError):
+        entry = None
+    if not entry:
+        raise ValueError("找不到章节，请先更新目录")
+    if what == "stage" and not scene_id.startswith("ak_"):
+        raise ValueError("这章没有独立演出")
+    group = entry.get("groupId")
+    if what == "book" and group:
+        ids = [e["id"] for e in library.catalog_rows() if e.get("groupId") == group
+               and e.get("categoryTitle") == entry.get("categoryTitle")]
+        if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", sid) for sid in ids):
+            raise ValueError("目录里的章节编号无效")
+        return ids, entry.get("chapterTitle") or scene_id
+    return [scene_id], entry.get("title_zh") or scene_id
+
+
 def _steps_for(what: str) -> list[str]:
+    if what in ("catalog", "chapter", "book", "stage"):
+        return [what]
+    if what == "reading":
+        return ["reading", "indexes"]
+    if what == "core":
+        return ["assets", "indexes"]
     if what == "all":
-        return ["assets", "indexes", "model"]
+        return list(STEP_KEYS)
+    if what == "dub":
+        return list(DUB_KEYS)
     if what in STEP_KEYS:
         return [what]
     raise ValueError(f"不认识的 setup 项：{what}")
+
+
+def missing_dub():
+    checks = {"runtime": engines.ACTIVE.python, "model": model_ready, "voices": voices_ready}
+    return [STEP_TITLES[k] for k, check in checks.items() if not check()]
+
+
+def updating_dub():
+    running = _running_summary()
+    return bool(running and running["what"] in (*DUB_KEYS, "all", "dub"))
+
+
+def open_snapshot():
+    from . import search
+    with _JOBS_LOCK:
+        if _ACTIVE and _ACTIVE.status in ("queued", "running"):
+            raise ValueError("下载正在进行，请先停止任务或等它完成。")
+        details = catalog_updates.install()
+        invalidate_status()
+        search.invalidate_indexes()
+        catalog_updates.invalidate()
+        return details
 
 
 def _running_summary() -> dict | None:
@@ -506,14 +557,29 @@ def _running_summary() -> dict | None:
             return None
         return {
             "id": job.id,
-            "what": job.what,
+            "what": job.what, "withExpressions": job.with_expressions,
             "status": job.status,
             "phase": job.phase,
             "percent": round(job.percent, 1),
         }
 
 
-def start(what: str, force: bool = False) -> dict:
+def index_progress() -> dict | None:
+    """准备页已在构建时，搜索页只订阅进度，不能启动第二个写入者。"""
+    with _JOBS_LOCK:
+        job = _ACTIVE
+        if not job or job.status not in ("queued", "running"):
+            return None
+        entry = job.snapshot(1)["items"].get("indexes")
+        if not entry or entry["status"] not in ("pending", "running"):
+            return None
+        return {"ready": False, "building": True, "percent": entry["percent"],
+                "done": entry["done"], "total": entry["total"],
+                "progress": entry["phase"] or "正在准备本地剧情"}
+
+
+def start(what: str, force: bool = False, scene_id: str = "", *, archive=None,
+          with_expressions: bool = False) -> dict:
     """起后台任务；已有任务在跑就复用（返回 reused=true）。
 
     ``force=True`` 只影响素材 / 索引：给 pipeline/bootstrap.py 加 ``--force``，
@@ -527,13 +593,25 @@ def start(what: str, force: bool = False) -> dict:
         job = _ACTIVE
         if job is not None and job.status in ("queued", "running"):
             return {"jobId": job.id, "status": job.status, "what": job.what, "reused": True}
-        job = Job(what, force=force)
+        job = Job(what, force=force, scene_id=scene_id, with_expressions=with_expressions)
+        if archive is not None:
+            job.archive = archive
+            job.imported = True
+            job.label = "导入配音环境"
         JOBS[job.id] = job
         # 只保留最近 20 个
         for jid in list(JOBS)[:-20]:
             JOBS.pop(jid, None)
         _ACTIVE = job
-    threading.Thread(target=_run, args=(job,), name=f"ts-setup-{job.id}", daemon=True).start()
+    def run():
+        try:
+            _run(job)
+        finally:
+            if job.archive is not None:
+                job.archive.close()
+                job.archive = None
+
+    threading.Thread(target=run, name=f"ts-setup-{job.id}", daemon=True).start()
     return {"jobId": job.id, "status": job.status, "what": job.what, "reused": False}
 
 
@@ -584,8 +662,10 @@ def _kill_proc(proc: subprocess.Popen | None) -> None:
         pass
 
 
-def _popen(cmd: list[str]) -> subprocess.Popen:
+def _popen(cmd: list[str], *, bulk: bool = False) -> subprocess.Popen:
     env = dict(os.environ)
+    if bulk:
+        env["TS_SETUP_BULK"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONPATH"] = str(ROOT) + (
@@ -615,33 +695,62 @@ _BOOTSTRAP_HEADER = re.compile(r"〔(\d+)/(\d+)〕\s*(.+?)\s*\[([a-z_]+)\]\s*$")
 
 def _run_bootstrap(job: Job, key: str) -> None:
     """跑 pipeline/bootstrap.py（素材 / 索引），按盘上字节或步骤数算进度。"""
-    item = job.items[key]
-    if key == "assets":
-        only = "library,story,assets,voices,simdata"
-        total = EST_ASSETS
+    from . import library, search
+    text_only = job.what == "reading" or (job.what == "indexes" and not assets_ready(light=True))
+    if key == "reading":
+        only, total = "reading", EST_READING
+    elif key == "assets":
+        only, total = "library,story,assets,simdata", EST_ASSETS
+    elif key == "voices":
+        only, total = "voices", EST_VOICES
     else:
-        # 有立绘才带 thumbs（否则 build_thumbs 会因为缺 characters 失败）
-        only = "indexes,thumbs" if assets_ready() else "indexes"
-        total = max(1, len(only.split(",")))
+        only = "indexes" if text_only else "indexes,thumbs"
+        total = 2 if text_only else 3
 
     job.set_item(key, status="running", phase="启动下载…", total=total)
     job.phase = "启动下载…"
-    job.add_log(f"$ python -m pipeline.bootstrap --only {only}")
+    job.set_item(key, unit="steps" if key == "indexes" else "bytes")
 
     cmd = [
         sys.executable, "-u", str(BOOTSTRAP),
         "--only", only, "--workers", "8", "--interval", "0.12", "--retries", "2",
     ]
-    if job.force and key == "assets":
-        # 让 bootstrap 重新检查每一步；fetch_* 自己幂等，已存在的文件不会重下，
-        # 只有新章节 / 缺失 / 损坏的文件才补。剧情更新的入口就是这个。
-        cmd += ["--force", "library,story,assets,voices,simdata"]
-    elif job.force and key == "indexes":
-        # 素材更新后索引必须重建，否则搜索 / 缩略图还是旧的
-        cmd += ["--force", "search_index,pinyin_index,thumbs"]
-    proc = _popen(cmd)
+    if text_only:
+        cmd.append("--text-only")
+    if key == "assets" and job.with_expressions:
+        cmd.append("--with-expressions")
+    if key == "reading":
+        # 即使旧的完成记录还在，正文缺失也要重新核对。fetch_library 按分片版本续传。
+        cmd.extend(["--force", "reading"])
+    elif key == "assets":
+        if job.force or not assets_ready(light=True):
+            cmd.extend(["--force", only])
+        elif job.with_expressions:
+            # 已有基础素材的老用户也要重跑下载计划与演出索引。
+            cmd.extend(["--force", "assets,simdata"])
+    elif key == "voices":
+        cmd.extend(["--force", "voices"])
+    elif key == "indexes":
+        # 正文、演出分片或音色映射改变后不能沿用旧索引。
+        cmd.extend(["--force", only])
+    def measured_bytes():
+        if key == "voices":
+            return dir_bytes(config.VOICES, skip_top=(".cache",))
+        return dir_bytes(config.SCENE) if key == "reading" else assets_bytes()
+
+    if key != "indexes":
+        job.sample_bytes(key, measured_bytes(),
+                         total, calc_speed=False)
+    else:
+        job.set_step_progress(key, 0, total, 0, 0)
+    job.add_log("准备参数 " + " ".join(cmd[3:]))
+    if job.cancelled:
+        raise _Cancelled()
+    proc = _popen(cmd, bulk=key == "assets")
     job.proc = proc
-    step_info = {"index": 0, "count": max(1, len(only.split(","))), "name": ""}
+    if job.cancelled:
+        _kill_proc(proc)
+    step_info = {"index": 0, "count": total if key == "indexes" else 1, "name": ""}
     stop = threading.Event()
 
     def reader() -> None:
@@ -663,18 +772,20 @@ def _run_bootstrap(job: Job, key: str) -> None:
                     done = max(0, step_info["index"] - 1)
                     pct = done * 100.0 / step_info["count"]
                     job.set_step_progress(key, done, step_info["count"], pct)
-            elif line.strip().startswith("$ "):
-                # 只留脚本名 + 参数：别把解释器的绝对路径甩到界面「当前步骤」里
-                parts = line.strip()[2:].split()
-                if len(parts) >= 2 and parts[0].lower().endswith(("python.exe", "python")):
-                    parts = [Path(parts[1]).name] + parts[2:]
-                job.set_item(key, phase=" ".join(parts)[:100])
+            elif key in ("reading", "assets") and step_info["name"] in ("reading", "library"):
+                progress = re.search(r"(\d+)/(\d+) errors=(\d+)", line)
+                if progress:
+                    n, count, errors = progress.groups()
+                    phase = f"剧情分片 {n} / {count}" + (f" · {errors} 份需重试" if errors != "0" else "")
+                    job.set_item(key, phase=phase)
+                    job.phase = phase
 
     def monitor() -> None:
         while not stop.wait(2.0):
             try:
-                if key == "assets":
-                    job.sample_bytes(key, assets_bytes(), total)
+                if key in ("reading", "assets", "voices"):
+                    size = measured_bytes()
+                    job.sample_bytes(key, size, total)
                 else:
                     n = step_info["count"]
                     idx = max(1, step_info["index"])
@@ -694,6 +805,12 @@ def _run_bootstrap(job: Job, key: str) -> None:
         rt.join(timeout=5)
         mt.join(timeout=5)
         job.proc = None
+        # 同一次批量任务可能已发布新目录和媒体，然后才断网或被取消。
+        if key in ("reading", "assets", "voices"):
+            library.invalidate_library()
+        if key in ("reading", "assets", "indexes"):
+            search.invalidate_indexes()
+        invalidate_status()
 
     if job.cancelled:
         raise _Cancelled()
@@ -702,34 +819,83 @@ def _run_bootstrap(job: Job, key: str) -> None:
             f"pipeline/bootstrap.py 退出码 {code}",
             _humanize(job, key),
         )
-    # 收尾：按真实产物把百分比钉到 100（bootstrap 退出 0 = 全部步骤完成）
-    job.set_item(key, status="done", percent=100.0, phase="完成", speed=0.0)
-    if key == "assets":
-        b = assets_bytes()
-        job.set_item(key, done=b, total=max(b, EST_ASSETS))
-        job.done, job.total = b, max(b, EST_ASSETS)
+    if key == "voices":
+        if not voices_ready():
+            raise _StepFailed("参考音色未下载完整", "请重试以补齐音色和名称映射。")
+        job.done = job.total = measured_bytes()
+    elif key in ("reading", "assets"):
+        info = reading_info()
+        b = info["bytes"] if key == "reading" else assets_bytes()
+        if not info["ready"] or (key == "assets" and not assets_ready(measured=b, allow_pending=True)):
+            raise _StepFailed("素材仍有缺失", "请重试以补齐文件，已下载的正文会保留。")
+        if key == "assets":
+            from pipeline.fetch_library import publish_bulk_media
+            publish_bulk_media(config.LIBRARY)
+            library.invalidate_library()
+        job.done, job.total = b, b
     else:
+        if not indexes_ready():
+            raise _StepFailed("索引未写入", "请检查剩余空间和目录写入权限，再重建索引。")
         job.done, job.total = step_info["count"], step_info["count"]
+    job.set_item(key, status="done", percent=100.0, phase="完成", speed=0.0,
+                 done=job.done, total=job.total)
     with job._lock:
         job.percent = _overall_percent(job, key, 100.0)
 
 
 # ---------------------------------------------------------------- 执行：模型
+def _run_runtime(job: Job) -> None:
+    key = "runtime"
+    job.set_item(key, status="running", phase="检查配音组件", unit="bytes")
+    previous_phase, last_time, last_done = "", 0.0, 0
+
+    def check():
+        if job.cancelled:
+            raise _Cancelled()
+
+    def progress(phase, done, total):
+        nonlocal previous_phase, last_time, last_done
+        now = time.monotonic()
+        if previous_phase == phase and now - last_time < 0.2 and done < total:
+            return
+        speed = max(0, done - last_done) / max(0.01, now - last_time) if previous_phase == phase else 0
+        if previous_phase != phase:
+            job.add_log(phase)
+            job.set_item(key, phase=phase)
+        previous_phase, last_time, last_done = phase, now, done
+        unpacking = phase.startswith("解压")
+        pct = (70 if unpacking else 0) + (30 if unpacking else 70) * done / max(1, total)
+        job.set_step_progress(key, done, total, pct, speed)
+
+    try:
+        runtime_install.install(engines.ACTIVE, progress, check, source=job.archive)
+    except (runtime_install.InstallError, OSError) as exc:
+        raise _StepFailed("配音环境安装未完成", str(exc)) from exc
+    job.set_item(key, status="done", percent=100.0, phase="完成", speed=0.0)
+    job.percent = _overall_percent(job, key, 100)
+    invalidate_status()
+
+
 def _run_model(job: Job) -> None:
-    item = job.items["model"]
-    home, _weights, _code = model_paths()
-    job.set_item("model", status="running", phase="连接模型源…", total=EST_MODEL)
+    model = engines.ACTIVE.model
+    home = model.home()
+    script = ROOT / "pipeline" / model.script
+    job.set_item("model", status="running", phase="连接模型源…", total=engines.ACTIVE.model.estimate)
     job.phase = "连接模型源…"
-    job.add_log(f"$ python pipeline/fetch_model.py --home {home}")
+    job.add_log(f"$ python pipeline/{model.script} --home {home}")
 
     cmd = [
-        sys.executable, "-u", str(FETCH_MODEL),
+        sys.executable, "-u", str(script),
         "--home", str(home),
         "--workers", "3",
         "--max-mbps", "80",
     ]
+    if job.cancelled:
+        raise _Cancelled()
     proc = _popen(cmd)
     job.proc = proc
+    if job.cancelled:
+        _kill_proc(proc)
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
@@ -745,13 +911,13 @@ def _run_model(job: Job) -> None:
                 job.set_item(
                     "model",
                     done=int(d.get("done") or 0),
-                    total=int(d.get("total") or EST_MODEL),
-                    phase=str(d.get("phase") or item["phase"] or "下载中"),
+                    total=int(d.get("total") or engines.ACTIVE.model.estimate),
+                    phase=str(d.get("phase") or job.items["model"]["phase"] or "下载中"),
                 )
                 job.set_step_progress(
                     "model",
                     int(d.get("done") or 0),
-                    int(d.get("total") or EST_MODEL),
+                    int(d.get("total") or engines.ACTIVE.model.estimate),
                     pct,
                     float(d.get("speed") or 0.0),
                 )
@@ -768,11 +934,13 @@ def _run_model(job: Job) -> None:
     if job.cancelled:
         raise _Cancelled()
     if code != 0:
-        raise _StepFailed(f"pipeline/fetch_model.py 退出码 {code}", _humanize(job, "model"))
+        raise _StepFailed(f"pipeline/{model.script} 退出码 {code}", _humanize(job, "model"))
+    if not model_ready():
+        raise _StepFailed("模型文件不全", "请重试以校验并补齐模型文件。")
     job.set_item("model", status="done", percent=100.0, phase="完成", speed=0.0)
     with job._lock:
         job.percent = _overall_percent(job, "model", 100.0)
-        job.total = max(job.total, EST_MODEL)
+        job.total = max(job.total, engines.ACTIVE.model.estimate)
         job.done = job.total
 
 
@@ -780,6 +948,10 @@ def _run_model(job: Job) -> None:
 def _humanize(job: Job, key: str) -> str:
     text = "\n".join(job.log[-60:])
     free = disk_free(ROOT)
+    if key in ("catalog", "chapter", "book", "stage"):
+        errors = [line[13:] for line in text.splitlines() if line.startswith("[user-error] ")]
+        if errors:
+            return errors[-1]
     # 工程性错误（不是网络/磁盘）：别让用户以为「再点一次就会好」。
     if re.search(r"FileNotFoundError|No such file or directory|Errno 2", text):
         return ("素材/索引步骤写文件失败（目录不存在或没有写权限）。"
@@ -800,6 +972,118 @@ def _humanize(job: Job, key: str) -> str:
     return "下载中断了：点「重试」会从断点继续，已下载的不会丢。"
 
 
+# ---------------------------------------------------------------- 按需下载
+def _coverage_stamp() -> tuple[int, int] | None:
+    try:
+        st = (config.DATA / "assets" / "coverage_scenes.json").stat()
+        return st.st_ino, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _stage_failure(job: Job, title: str, *, fresh_report: bool) -> str:
+    from pipeline import fetch_library
+    body = fetch_library.local_record(config.SCENE / (job.scene_id + ".json"), job.scene_id)
+    if not body:
+        return "本章正文未能保存或文件已损坏，演出尚未就绪。" + _humanize(job, "stage")
+    reason = title + "失败"
+    if fresh_report:
+        try:
+            report = json.loads((config.DATA / "assets" / "coverage_scenes.json").read_bytes())
+            counts = report["scenes"][job.scene_id]["per_category"]
+            labels = {"character": "立绘", "background": "背景", "image": "插画",
+                      "music": "音乐", "audio": "音效", "expression": "表情"}
+            missing = [f"{name} {n}" for key, name in labels.items()
+                       if isinstance(n := counts.get(key, {}).get("missing"), int) and n > 0]
+            if missing:
+                reason = "演出还缺" + "、".join(missing)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            pass
+    return "本章正文仍可阅读。" + reason + "。" + _humanize(job, "stage")
+
+
+def _run_selection(job: Job) -> None:
+    from . import library, search
+    key = job.what
+    scenes = [arg for sid in job.selection for arg in ("--scene", sid)]
+    if key == "catalog":
+        commands = [("获取剧情目录", "fetch_library.py", "--what", "catalog")]
+    else:
+        commands = [(f"保存正文 · {len(job.selection)} 章", "fetch_library.py", "--what", "reading", *scenes)]
+        if key == "stage":
+            # 最后才发布媒体记录。缺脚本或图片时，不向用户显示可播放。
+            commands.extend([
+                ("下载本章剧本", "fetch_story_text.py", *scenes),
+                ("核对本章立绘、表情、插画和音乐", "fetch_assets.py",
+                 "--require-complete", "--allow-missing-expressions", *scenes),
+                ("更新本地演出资源表", "build_sim_data.py", "--out", str(config.DATA / "sim" / "sim-data.json")),
+                ("保存本章演出记录", "fetch_library.py", "--what", "media", *scenes),
+            ])
+    for i, (title, script, *args) in enumerate(commands):
+        if job.cancelled:
+            raise _Cancelled()
+        job.phase = title
+        job.set_item(key, status="running", phase=title, unit="steps")
+        job.set_step_progress(key, i, len(commands), i * 100 / len(commands), 0)
+        previous = _coverage_stamp() if script == "fetch_assets.py" else None
+        cmd = [sys.executable, "-u", str(ROOT / "pipeline" / script), *args]
+        if key == "stage" and i == 0:
+            cmd.insert(3, "--reuse-story")
+        proc = _popen(cmd)
+        job.proc = proc
+        try:
+            if job.cancelled:
+                _kill_proc(proc)
+            assert proc.stdout is not None
+            with proc.stdout:
+                for line in proc.stdout:
+                    job.add_log(line)
+                    if line.startswith("[phase] "):
+                        job.phase = line[8:].strip()
+                        job.set_item(key, phase=job.phase)
+                    elif line.startswith("[result] "):
+                        job.hint = line[9:].strip()
+                    match = re.search(r"(\d+)/(\d+) errors=(\d+)", line)
+                    if match:
+                        part = int(match[1]) / max(1, int(match[2]))
+                        job.set_step_progress(key, i, len(commands), (i + part) * 100 / len(commands))
+            code = proc.wait()
+        finally:
+            job.proc = None
+            library.invalidate_library()
+            invalidate_status()
+        if job.cancelled:
+            raise _Cancelled()
+        if code:
+            if key == "stage":
+                fresh = script == "fetch_assets.py" and _coverage_stamp() != previous
+                hint = _stage_failure(job, title, fresh_report=fresh)
+            else:
+                hint = _humanize(job, key)
+            raise _StepFailed(title + "失败", hint)
+    if key == "catalog":
+        catalog_updates.invalidate()
+    if key == "catalog" and not reading_info()["total"]:
+        raise _StepFailed("目录为空", "请检查网络后重试。")
+    if any(not (config.SCENE / (sid + ".json")).is_file() for sid in job.selection):
+        raise _StepFailed("部分正文缺失", "请重试以补齐正文。")
+    if key == "stage" and not library.media_path(job.scene_id):
+        raise _StepFailed("没有本章演出数据", "仍可阅读正文。")
+    if key == "stage":
+        try:
+            coverage = portrait_coverage(job.scene_id)
+            job.set_item(key, portraits=coverage)
+            missing = coverage["expression"]["missing"]
+            if missing:
+                job.hint = f"本章可播放，还有 {missing} 张表情未下载。可在章节列表检查并补齐。"
+        except ValueError as exc:
+            job.hint = str(exc)
+        if job.hint:
+            job.add_log(job.hint)
+    search.invalidate_indexes()
+    job.set_item(key, status="done", done=len(commands), total=len(commands), percent=100, phase="完成")
+
+
 # ---------------------------------------------------------------- 主流程
 def _run(job: Job) -> None:
     job.status = "running"
@@ -807,12 +1091,19 @@ def _run(job: Job) -> None:
         if job.cancelled:
             break
         try:
-            if key == "assets":
-                _run_bootstrap(job, "assets")
-            elif key == "indexes":
-                _run_bootstrap(job, "indexes")
+            checks = {"runtime": engines.ACTIVE.python, "model": model_ready, "voices": voices_ready}
+            if key in checks and job.what in ("all", "dub") and checks[key]():
+                job.set_item(key, status="done", percent=100.0, phase="复用已安装组件")
+                job.percent = _overall_percent(job, key, 100)
+                continue
+            if key in ("reading", "assets", "indexes", "voices"):
+                _run_bootstrap(job, key)
+            elif key == "runtime":
+                _run_runtime(job)
             elif key == "model":
                 _run_model(job)
+            else:
+                _run_selection(job)
         except _Cancelled:
             job.status = "cancelled"
             job.set_item(key, status="cancelled", phase="已取消")
@@ -830,7 +1121,8 @@ def _run(job: Job) -> None:
                 job.items[k]["status"] == "done" for k in ("assets", "indexes")
                 if k in job.items
             )
-            if job.what == "all" and key == "model" and done_required:
+            if ((job.what == "all" and key in DUB_KEYS and done_required)
+                    or (key == "indexes" and reading_info()["ready"])):
                 job.status = "partial"
             else:
                 job.status = "failed"

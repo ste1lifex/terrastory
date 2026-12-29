@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('terrastory', {
   progressSet: (id, val) => ipcRenderer.invoke('ts:progress:set', id, val),
   /** 后端 base URL（实时：后端重启换端口后也是最新值；未就绪时为空串） */
   apiBase: () => apiBase,
+  openMirror: (url) => ipcRenderer.invoke('ts:open-mirror', url),
   /** 后端托管状态 / 重启（页面上「点此重试」用，永远不用用户去跑命令） */
   backend: {
     status: () => ipcRenderer.invoke('ts:backend:status'),

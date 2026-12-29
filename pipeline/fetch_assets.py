@@ -28,6 +28,7 @@
     python pipeline/fetch_assets.py --all --with-characters # 加上全部立绘（很占盘）
     python pipeline/fetch_assets.py --all-chars --sample 20 # 抽样 20 组：体积/耗时推算
     python pipeline/fetch_assets.py --all-chars             # 全量立绘（分批 300 组，可续跑）
+    python pipeline/fetch_assets.py --all-chars --with-expressions  # 同时补齐拆分表情
     python pipeline/fetch_assets.py --verify                # PIL 抽查已下载图片
     python pipeline/fetch_assets.py --event act53side --dry-run   # 只解析不下载
 
@@ -71,16 +72,19 @@ import re
 import sys
 import threading
 import time
+import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Sequence
+from urllib.parse import quote
 
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from terrastory import config  # noqa: E402
+from terrastory import config, portrait_assets  # noqa: E402
+from pipeline import fetch_story_text  # noqa: E402
 
 # 控制台/日志统一 UTF-8（Windows 默认 cp936，中文进度会变成乱码）
 for _stream in (sys.stdout, sys.stderr):
@@ -170,10 +174,15 @@ def free_gb(path: Path = ASSETS) -> float:
 
 def atomic_write_bytes(dst: Path, data: bytes) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".part")
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.replace(tmp, dst)
+    # 独立暂存文件，防止多项下载并发时覆盖另一个写入者。
+    fh = tempfile.NamedTemporaryFile(dir=dst.parent, prefix="ts-", suffix=".part", delete=False)
+    tmp = Path(fh.name)
+    try:
+        with fh:
+            fh.write(data)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def atomic_write_json(dst: Path, obj) -> None:
@@ -187,10 +196,13 @@ def atomic_write_json(dst: Path, obj) -> None:
 # 完整性校验：坏文件宁可判定为「没下到」，也不要留在镜像里
 # --------------------------------------------------------------------------- #
 
+PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+
+
 def asset_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".png":
-        return "png"
+        return "portrait" if path.parent.parent.name == "characters" else "png"
     if suffix == ".mp3":
         return "mp3"
     if suffix == ".json":
@@ -202,6 +214,9 @@ def content_problem(data: bytes, kind: str, stem: str = "") -> str | None:
     """返回问题描述；None 表示内容合格。"""
     if not data:
         return "empty-body"
+    if kind == "portrait":
+        # 脸片可能不到 2 KiB，使用完整 PNG 校验。
+        return None if portrait_assets.valid_png_bytes(data) else "bad-portrait"
     if kind == "png":
         if not data.startswith(PNG_MAGIC):
             # 典型的错误页 / 空占位（有的 CDN 会回一段 HTML）
@@ -210,6 +225,8 @@ def content_problem(data: bytes, kind: str, stem: str = "") -> str | None:
         limit = 64 if stem in PNG_TINY_STEMS else PNG_MIN_BYTES
         if len(data) < limit:
             return f"png-too-small({len(data)}B)"
+        if not data.endswith(PNG_END):
+            return "png-truncated"
         return None
     if kind == "mp3":
         if len(data) < MP3_MIN_BYTES:
@@ -227,12 +244,14 @@ def content_problem(data: bytes, kind: str, stem: str = "") -> str | None:
 
 
 def asset_valid(path: Path, kind: str | None = None) -> bool:
-    """本地文件是否可当作「已下好」——只读文件头几十字节，扫几千个也很快。"""
+    """校验本地资产，立绘和小表情使用同一套 PNG 检查。"""
     try:
         size = path.stat().st_size
         if size <= 0:
             return False
         kind = kind or asset_kind(path)
+        if kind == "portrait":
+            return portrait_assets.valid_png(path)
         if kind == "png":
             limit = 64 if path.stem in PNG_TINY_STEMS else PNG_MIN_BYTES
             if size < limit:
@@ -241,6 +260,10 @@ def asset_valid(path: Path, kind: str | None = None) -> bool:
             return False
         with open(path, "rb") as fh:
             head = fh.read(16)
+            if kind == "png":
+                fh.seek(-len(PNG_END), 2)
+                if fh.read() != PNG_END:
+                    return False
     except OSError:
         return False
     if kind == "png":
@@ -410,7 +433,7 @@ class Http:
             try:
                 self._pace()
                 self.gate.acquire()
-                r = self.sess.get(url, timeout=timeout)
+                r = self.sess.get(url, timeout=(6, min(timeout, 30)))
                 code = r.status_code
                 if code == 200:
                     payload = r.json()          # 先解析再放闸：json 异常不会重复 release
@@ -444,19 +467,14 @@ class Http:
         missing = 所有候选都 404（上游确实没有）；corrupt = 只有占位/坏文件；
         fail = 重试后仍然失败（网络/5xx）。
 
-        已存在但校验不过的文件会被删掉重下 —— 镜像里不留坏文件。
+        只有取得并验证新文件后才原子替换旧文件。
         """
         kind = kind or asset_kind(dst)
-        if dst.is_file():
-            if asset_valid(dst, kind):
-                return "skip", dst.stat().st_size
-            try:
-                dst.unlink()             # 上次留下的 0 字节 / 占位文件
-            except OSError:
-                pass
+        if dst.is_file() and asset_valid(dst, kind):
+            return "skip", dst.stat().st_size
 
-        last_err = "no-candidate"
         saw_corrupt = False
+        saw_failure = False
         attempts_total = self.retries + 1
         for url in urls:
             for attempt in range(attempts_total):
@@ -464,7 +482,7 @@ class Http:
                 try:
                     self._pace()
                     self.gate.acquire()
-                    r = self.sess.get(url, timeout=timeout)
+                    r = self.sess.get(url, timeout=(6, min(timeout, 30)))
                     code = r.status_code
                     if code == 200:
                         data = r.content
@@ -478,8 +496,7 @@ class Http:
                         self.gate.release(False)
                         released = True
                         saw_corrupt = True
-                        last_err = problem
-                        self.stats.corrupt += 1
+                        last_err = "corrupt"
                         log(f"  !!! 内容不合格 {problem} {url}（第 {attempt + 1} 次）")
                     elif code == 404:
                         self.gate.release(True)
@@ -501,12 +518,15 @@ class Http:
                         self.gate.release(False)
                         released = True
                     last_err = f"{type(exc).__name__}"
-                self.stats.add_retry()
                 if attempt < self.retries:
+                    self.stats.add_retry()
                     self._backoff(attempt)
-        if last_err == "404":
-            return "missing", 0
-        return ("corrupt" if saw_corrupt and not last_err.startswith("http") else "fail"), 0
+            if last_err not in ("404", "corrupt"):
+                saw_failure = True
+        # 最后一个备选的 404 不能掩盖其他地址的超时或损坏。
+        if not urls or saw_failure:
+            return "fail", 0
+        return ("corrupt" if saw_corrupt else "missing"), 0
 
     # -- manifest API ------------------------------------------------------- #
     def manifest_children(self, ver: int, path: str | None):
@@ -610,7 +630,7 @@ def parse_script(text: str) -> Refs:
                     refs.background[piece] += 1
 
         # ---- 立绘 ------------------------------------------------------ #
-        if d == "charslot" and a.get("name"):
+        if d in ("charslot", "charactercutin") and a.get("name"):
             refs.character[a["name"].strip()] += 1
         elif d == "character":
             # 老式主线/活动： [Character(name="avg_npc_029", name2="char_325_bison_1#2")]
@@ -746,6 +766,15 @@ def fetch_event_scripts(http: Http, event: str) -> tuple[dict[str, str], list[st
 # 元数据
 # --------------------------------------------------------------------------- #
 
+def valid_meta(label: str, data) -> bool:
+    if not isinstance(data, dict) or not data:
+        return False
+    if label == "character.json":
+        return all(isinstance(item, dict) for item in data.values()) and any(
+            isinstance(item.get("array"), list) and item["array"] for item in data.values())
+    return any(isinstance(item, (dict, list)) for item in data.values())
+
+
 def fetch_meta(http: Http) -> tuple[dict, dict]:
     """拉 character.json / metadata.json，返回解析后的两个 dict。"""
     ASSETS.mkdir(parents=True, exist_ok=True)
@@ -757,22 +786,26 @@ def fetch_meta(http: Http) -> tuple[dict, dict]:
         dst: Path = local
         if dst.is_file() and dst.stat().st_size > 0:
             try:
-                out[label] = json.loads(dst.read_text(encoding="utf-8"))
+                out[label] = json.loads(dst.read_text(encoding="utf-8-sig"))
+                if not valid_meta(label, out[label]):
+                    raise ValueError("素材清单结构无效")
                 log(f"  元数据 {label}: 已存在 {human(dst.stat().st_size)}，"
                     f"{len(out[label])} 项")
                 continue
-            except json.JSONDecodeError:
+            except (OSError, ValueError, RecursionError):
                 log(f"  元数据 {label} 解析失败，重新下载")
         url = f"{CDN}/{remote}"
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + 50
+        log(f"[phase] 正在获取演出资源表 {label}")
         while True:
-            data = http.get_json(url, timeout=120)
-            if isinstance(data, (dict, list)):
+            data = http.get_json(url, timeout=20, retries=0)
+            if valid_meta(label, data):
                 atomic_write_bytes(dst, json.dumps(data, ensure_ascii=False).encode("utf-8"))
                 out[label] = data
                 log(f"  元数据 {label}: 下载 {human(dst.stat().st_size)}，{len(data)} 项")
                 break
             if time.monotonic() > deadline:
+                log("[user-error] PRTS 演出资源表连接失败或内容不完整。正文仍可阅读，稍后重试本章演出即可。")
                 raise SystemExit(f"元数据 {label} 拉取失败：{url}")
             time.sleep(3)
     return out["character.json"], out["metadata.json"]
@@ -940,7 +973,7 @@ def path_to_asset_url(manifest_path: str) -> str:
     """manifest 路径 -> CDN URL（按扩展名补后缀）。"""
     p = manifest_path
     if p.startswith(AUDIO_ROOT):
-        return f"{CDN}/audio/{p[len(AUDIO_ROOT):]}.mp3"
+        return f"{CDN}/audio/{quote(p[len(AUDIO_ROOT):], safe='/')}.mp3"
     if p.startswith("avg/backgrounds/"):
         return f"{CDN}/avg/background/{p[len('avg/backgrounds/'):]}.png"
     if p.startswith("avg/images/"):
@@ -988,7 +1021,8 @@ def character_files(characters: dict) -> list[tuple[str, str]]:
             base = str(grp.get("base") or "").strip()
             if base:
                 owner.setdefault(base, gname)
-    return [(owner[p], p) for p in sorted(owner)]
+    return [(owner[p], p) for p in sorted(owner)
+            if portrait_assets.valid_path(f"characters/{p}.png")]
 
 
 def encode_image_path(image: str) -> str:
@@ -996,12 +1030,12 @@ def encode_image_path(image: str) -> str:
     return image.replace("%", "%25").replace("#", "%23").replace(" ", "%20")
 
 
-def char_need(image: str) -> Need:
+def char_need(image: str, *, expression: bool = False) -> Need:
     """立绘文件 -> Need。本地名沿用 ``characters/<image>.png``，保留原目录层级。"""
     urls = [f"{CDN}/avg/characters/{encode_image_path(image)}.png"]
     if image.lower() != image:
         urls.append(f"{CDN}/avg/characters/{encode_image_path(image.lower())}.png")
-    return Need("character", image, urls, f"characters/{image}.png")
+    return Need("expression" if expression else "character", image, urls, f"characters/{image}.png")
 
 
 # --------------------------------------------------------------------------- #
@@ -1010,7 +1044,7 @@ def char_need(image: str) -> Need:
 
 @dataclass
 class Need:
-    cat: str                       # background / image / character / audio / music
+    cat: str                       # background / image / character / expression / audio / music
     key: str                       # 脚本里的原始 token
     urls: list[str]                # 候选 URL（按顺序试）
     local: str                     # 相对 data/assets 的本地路径
@@ -1018,8 +1052,77 @@ class Need:
     note: str = ""
 
 
+PORTRAITS = ("character", "expression")
+
+
+def need_file(need: Need) -> Path | None:
+    """返回真正可读取的文件，本地缓存为只读来源，不重复存进剧情库。"""
+    if need.cat in PORTRAITS:
+        return portrait_assets.find_portrait(need.local, assets=ASSETS)
+    path = ASSETS / need.local
+    return path if asset_valid(path) else None
+
+
+def _available(needs: Iterable[Need]) -> dict[str, Path]:
+    """单次下载的有效文件快照。清单和多种报告复用，避免全量重复扫盘。"""
+    return {n.local: path for n in needs if (path := need_file(n))}
+
+
+def _portrait_target_ok(path: str) -> bool:
+    if not portrait_assets.valid_path(path):
+        return False
+    # data 自身可以是工作区联接，素材目录以下不允许再经过链接。
+    dst = ASSETS / path
+    return all(not (p.is_symlink() or p.is_junction()) for p in
+               (ASSETS, dst.parent.parent, dst.parent, dst, dst.with_name(dst.name + ".part")))
+
+
+# 变量表里还有数值、颜色和其他路径。只接受音频目录下无扩展名的相对文件名。
+# 真实路径包含 act24side#retro 和 d_avg_walk_Kal'tsit_loop，拼 URL 时再转义。
+_AUDIO_PATH = re.compile(r"audio/sound_beta_2/(?:[a-z0-9_-]+(?:#retro)?/)+[a-z0-9_-]+(?:'[a-z0-9_-]+)*")
+_DEVICE = re.compile(r"con|prn|aux|nul|(?:com|lpt)[1-9]")
+
+
+def _audio_path(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    path = value.lower()
+    if not _AUDIO_PATH.fullmatch(path) or any(_DEVICE.fullmatch(p) for p in path.split("/")):
+        return None
+    return path
+
+
+def story_audio_paths(variables: dict | None) -> dict[str, str]:
+    """按播放器的规则将变量名和路径转小写。保留完整目录，不按文件名猜角色或音效。"""
+    paths = {}
+    if isinstance(variables, dict):
+        for name, value in variables.items():
+            if isinstance(name, str) and name and isinstance(value, str):
+                path = _audio_path("audio/" + value)
+                if path:
+                    paths[name.lower()] = path
+    return paths
+
+
+def _story_variables(*, fetch_missing: bool = False) -> dict:
+    target = config.DATA / "story" / "story_variables.json"
+    variables = fetch_story_text.load_variables(target)
+    if fetch_missing and not variables:
+        if fetch_story_text.fetch_variables(2, target=target):
+            variables = fetch_story_text.load_variables(target)
+        if not variables:
+            log("  [提示] 未取到剧本音频变量表，暂用 CDN 索引，部分音效可能缺失。")
+    return variables
+
+
+def _audio_need(cat: str, key: str, path: str) -> Need:
+    local = "audio/" + path[len(AUDIO_ROOT):] + ".mp3"
+    return Need(cat, key, [path_to_asset_url(path)], local)
+
+
 class Resolver:
-    def __init__(self, characters: dict, indexes: Indexes) -> None:
+    def __init__(self, characters: dict, indexes: Indexes, variables: dict | None = None) -> None:
+        self.audio_paths = story_audio_paths(variables)
         self.chars = characters
         # character.json 的键大小写不一致（AVG_char_501_Durin_1 / avg_npc_029），
         # 脚本 token 一律按小写查
@@ -1033,9 +1136,9 @@ class Resolver:
         hit = self._memo.get(("background", name))
         if hit:
             return hit
-        urls = [f"{CDN}/avg/background/{name}.png"]
+        urls = [f"{CDN}/avg/background/{name.lower()}.png"]
         if name.lower() != name:
-            urls.append(f"{CDN}/avg/background/{name.lower()}.png")
+            urls.append(f"{CDN}/avg/background/{name}.png")
         need = Need("background", name, urls, f"background/{name}.png")
         self._memo[("background", name)] = need
         return need
@@ -1071,6 +1174,11 @@ class Resolver:
         if not m:
             return 0
         sym, sym_arg, idx_pre, grp = m.group(2), m.group(3), m.group(4), m.group(5)
+        if sym == "@":
+            return next((k for k, entry in enumerate(arr)
+                         if str(entry.get("alias") or "").casefold() == sym_arg.casefold()), 0)
+        if any(arg and (not arg.isdecimal() or len(arg) > 8) for arg in (sym_arg, idx_pre, grp)):
+            return 0
         names = [str(x.get("name") or "").lower() for x in arr]
         if sym == "$" or (idx_pre and grp):
             g = "$" + str(grp or sym_arg)
@@ -1114,39 +1222,57 @@ class Resolver:
         group = group.group(1) if group else token.strip()
         group = group.lower()
         meta = self.chars_low.get(group) or {}
-        note = ""
         image = None
         if meta:
             arr = meta.get("array") or []
             idx = min(self._char_index(meta, token), max(0, len(arr) - 1))
             if arr:
-                image = self._item_image(meta, arr[idx])
-        if image:
-            local = f"characters/{image}.png"
-            urls = [f"{CDN}/avg/characters/{image}.png"]
-            if image.lower() != image:
-                urls.append(f"{CDN}/avg/characters/{image.lower()}.png")
-        else:
-            note = "character.json 里没有这个组（按组名猜路径）"
-            local = f"characters/{group}/{group}.png"
-            urls = [f"{CDN}/avg/characters/{group}/{group}.png",
-                    f"{CDN}/avg/characters/{group}/{group}$1.png"]
-            if group.lower() != group:
-                urls += [f"{CDN}/avg/characters/{group.lower()}/{group.lower()}.png",
-                         f"{CDN}/avg/characters/{group.lower()}/{group.lower()}$1.png"]
+                item = arr[idx]
+                image = self._item_image(meta, item)
+                face = portrait_assets.expression_path(meta, item)
+                if face and portrait_assets.valid_path(face) and face.split("/")[1].lower() == group:
+                    self._memo[("expression", token)] = char_need(
+                        face.removeprefix("characters/").removesuffix(".png"), expression=True)
+        if image and portrait_assets.valid_path(f"characters/{image}.png"):
+            need = char_need(image)
+            need.key = token
+            self._memo[("character", token)] = need
+            return need
+        note = "character.json 里没有这个组（按组名猜路径）"
+        local = f"characters/{group}/{group}.png"
+        if not portrait_assets.valid_path(local):
+            return None
+        urls = [f"{CDN}/avg/characters/{group}/{group}.png",
+                f"{CDN}/avg/characters/{group}/{group}$1.png"]
         need = Need("character", token, urls, local, note=note)
         self._memo[("character", token)] = need
         return need
+
+    def expression(self, token: str) -> Need | None:
+        """与底图使用相同的 array 下标。整图式表情已在 character() 中处理。"""
+        self.character(token)
+        return self._memo.get(("expression", token))
+
+    def audio_path(self, key: str) -> str | None:
+        return self.audio_paths.get(key[1:].lower()) if key.startswith("$") else None
+
+    def ensure_audio_index(self, refs: Refs) -> None:
+        """单章和活动只在变量表不能覆盖时查询索引。"""
+        if self.idx.ver or all(self.audio_path(k) for k in (*refs.sound, *refs.music)):
+            return
+        if not self.idx.load():
+            self.idx.build()
+        elif not self.idx.ver:
+            self.idx.load_version()
 
     # -- 音效 ------------------------------------------------------------- #
     def sound(self, key: str) -> Need | None:
         hit = self._memo.get(("audio", key))
         if hit:
             return hit
-        path = self.idx.resolve_sound(key)
+        path = self.audio_path(key) or _audio_path(self.idx.resolve_sound(key))
         if path:
-            local = "audio/" + path[len(AUDIO_ROOT):] + ".mp3"
-            need = Need("audio", key, [path_to_asset_url(path)], local)
+            need = _audio_need("audio", key, path)
             self._memo[("audio", key)] = need
             return need
 
@@ -1170,10 +1296,9 @@ class Resolver:
         hit = self._memo.get(("music", key))
         if hit:
             return hit
-        path = self.idx.resolve_music(key)
+        path = self.audio_path(key) or _audio_path(self.idx.resolve_music(key))
         if path:
-            rel = path[len(AUDIO_ROOT) + len("music/"):]
-            need = Need("music", key, [path_to_asset_url(path)], f"audio/music/{rel}.mp3")
+            need = _audio_need("music", key, path)
             self._memo[("music", key)] = need
             return need
 
@@ -1203,8 +1328,8 @@ def build_needs(refs: Refs, resolver: Resolver) -> list[Need]:
         if cur:
             cur.refs += count
         else:
-            need.refs = count
-            needs[need.local] = need
+            # 解析器缓存会跨章节复用，统计次数限定在当前下载计划内。
+            needs[need.local] = replace(need, refs=count)
 
     for name, cnt in refs.background.items():
         add(resolver.background(name), cnt)
@@ -1212,6 +1337,7 @@ def build_needs(refs: Refs, resolver: Resolver) -> list[Need]:
         add(resolver.image(name), cnt)
     for token, cnt in refs.character.items():
         add(resolver.character(token), cnt)
+        add(resolver.expression(token), cnt)
     for key, cnt in refs.sound.items():
         add(resolver.sound(key), cnt)
     for key, cnt in refs.music.items():
@@ -1223,7 +1349,8 @@ def build_needs(refs: Refs, resolver: Resolver) -> list[Need]:
 # 下载执行
 # --------------------------------------------------------------------------- #
 
-def run_downloads(http: Http, needs: list[Need], limit: int = 0) -> dict[str, Need]:
+def run_downloads(http: Http, needs: list[Need], limit: int = 0, *,
+                  available: dict[str, Path] | None = None) -> dict[str, Need]:
     todo = needs[:limit] if limit else needs
     http.stats.total = len(todo)
     by_cat = Counter(n.cat for n in todo)
@@ -1235,7 +1362,17 @@ def run_downloads(http: Http, needs: list[Need], limit: int = 0) -> dict[str, Ne
 
     def work(need: Need) -> None:
         dst = ASSETS / Path(need.local)
-        status, nbytes = http.fetch(need.urls, dst)
+        if need.cat in PORTRAITS:
+            cached = need_file(need) if available is None else available.get(need.local)
+            if cached:
+                status, nbytes = "skip", cached.stat().st_size
+            elif not _portrait_target_ok(need.local):
+                status, nbytes = "fail", 0
+                need.note = "立绘或表情目录包含链接或路径无效"
+            else:
+                status, nbytes = http.fetch(need.urls, dst, kind="portrait")
+        else:
+            status, nbytes = http.fetch(need.urls, dst)
         if status not in ("ok", "skip") and not need.note:
             need.note = {"missing": "404（所有候选 URL 上游都没有）",
                          "corrupt": "内容不合格（占位/错误页），重试后仍未拿到真图",
@@ -1266,18 +1403,20 @@ def load_manifest() -> dict:
     return {"cdn": CDN, "assets": {}}
 
 
-def record_manifest(manifest: dict, needs: Iterable[Need]) -> None:
+def record_manifest(manifest: dict, needs: Iterable[Need],
+                    available: dict[str, Path] | None = None) -> None:
     assets = manifest.setdefault("assets", {})
     for need in needs:
-        dst = ASSETS / Path(need.local)
-        size = dst.stat().st_size if dst.is_file() else 0
-        if size <= 0:
+        dst = need_file(need) if available is None else available.get(need.local)
+        if not dst:
+            assets.pop(need.local, None)
             continue
         assets[need.local] = {
             "url": need.urls[0],
             "path": need.local,
-            "bytes": size,
+            "bytes": dst.stat().st_size,
             "cat": need.cat,
+            **({"cached": True} if dst != ASSETS / need.local else {}),
             "key": need.key,
             "refs": need.refs,
         }
@@ -1300,8 +1439,7 @@ def write_missing(event: str | None, needs: list[Need],
     missing: list[dict] = []
     missing_keys: set[tuple[str, str]] = set()
     for need in needs:
-        dst = ASSETS / Path(need.local)
-        if dst.is_file() and dst.stat().st_size > 0:
+        if need_file(need):
             continue
         info = extra.get((need.cat, need.key)) or {}
         entry = {
@@ -1339,22 +1477,43 @@ def write_missing(event: str | None, needs: list[Need],
     return report
 
 
+def per_category(needs: list[Need], available: dict[str, Path] | None = None) -> dict[str, dict]:
+    """按真实文件汇总。downloaded 表示本机可用数量，包含已存在的本地缓存。"""
+    per = {}
+    for need in needs:
+        row = per.setdefault(need.cat, dict(required=0, downloaded=0, missing=0, bytes=0))
+        row["required"] += 1
+        dst = need_file(need) if available is None else available.get(need.local)
+        if dst:
+            row["downloaded"] += 1
+            row["bytes"] += dst.stat().st_size
+        else:
+            row["missing"] += 1
+    return per
+
+
+def portrait_stats(needs: Iterable[Need], *, assets: Path | None = None) -> dict[str, dict]:
+    """体检入口与命令行使用同一计数口径。传入已按相对路径去重的下载计划。"""
+    root = ASSETS if assets is None else assets
+    result = {cat: dict(required=0, available=0, missing=0) for cat in PORTRAITS}
+    for need in needs:
+        if need.cat in result:
+            row = result[need.cat]
+            row["required"] += 1
+            found = portrait_assets.find_portrait(need.local, assets=root)
+            row["available" if found else "missing"] += 1
+    return result
+
+
+def _portrait_report(needs: list[Need], available: dict[str, Path]) -> dict:
+    portraits = {cat: [n.local for n in needs if n.cat == cat] for cat in PORTRAITS}
+    return {"portraits": portraits, "per_category": per_category(needs, available)}
+
+
 def write_coverage(event: str, needs: list[Need],
                    refs_total: int, effect_refs: Counter,
                    per_chapter: dict[str, dict] | None = None) -> dict:
-    per: dict[str, dict] = defaultdict(lambda: {"required": 0, "downloaded": 0,
-                                                "missing": 0, "bytes": 0})
-    for need in needs:
-        row = per[need.cat]
-        row["required"] += 1
-        dst = ASSETS / Path(need.local)
-        size = dst.stat().st_size if dst.is_file() else 0
-        if size > 0:
-            row["downloaded"] += 1
-            row["bytes"] += size
-        else:
-            row["missing"] += 1
-
+    per = per_category(needs)
     total = {"required": sum(r["required"] for r in per.values()),
              "downloaded": sum(r["downloaded"] for r in per.values()),
              "missing": sum(r["missing"] for r in per.values()),
@@ -1378,9 +1537,10 @@ def chapter_coverage(scripts: dict[str, str], resolver: Resolver) -> dict[str, d
     for fname, text in sorted(scripts.items()):
         ch_needs = build_needs(parse_script(text), resolver)
         row = {"required": len(ch_needs), "downloaded": 0, "missing": 0, "missing_keys": []}
+        available = _available(ch_needs)
+        row.update(_portrait_report(ch_needs, available))
         for need in ch_needs:
-            dst = ASSETS / Path(need.local)
-            if dst.is_file() and dst.stat().st_size > 0:
+            if need.local in available:
                 row["downloaded"] += 1
             else:
                 row["missing"] += 1
@@ -1429,14 +1589,9 @@ def run_scenes(http: Http, characters: dict, args, manifest: dict) -> list[dict]
     """``--scene <sceneId>``：扫描该章剧本引用到的立绘/背景/图片/音效/音乐，
     只下载本地缺失的那些。返回逐章报告。"""
     idx = Indexes(http)
-    if not idx.load() or args.refresh_index:
+    resolver = Resolver(characters, idx, _story_variables())
+    if args.refresh_index:
         idx.build()
-    else:
-        log(f"  索引：命中缓存（{len(idx.sound)} 音效 / {len(idx.music)} 音乐）")
-        if not idx.ver:
-            idx.load_version()
-
-    resolver = Resolver(characters, idx)
     manifest["cdn"] = CDN
     manifest.setdefault("assets", {})
     rows: list[dict] = []
@@ -1454,10 +1609,10 @@ def run_scenes(http: Http, characters: dict, args, manifest: dict) -> list[dict]
             continue
 
         refs = parse_script(text)
+        resolver.ensure_audio_index(refs)
         needs = build_needs(refs, resolver)
-        have = {n.local for n in needs
-                if (ASSETS / Path(n.local)).is_file()
-                and (ASSETS / Path(n.local)).stat().st_size > 0}
+        available = _available(needs)
+        have = set(available)
         todo = [n for n in needs if n.local not in have]
         by_cat = Counter(n.cat for n in todo)
         log(f"  asset {asset}：引用 bg={len(refs.background)} img={len(refs.image)} "
@@ -1469,26 +1624,26 @@ def run_scenes(http: Http, characters: dict, args, manifest: dict) -> list[dict]
                 log(f"    {n.cat:10s} {n.key:44s} -> {n.local}")
             rows.append({"scene": sid, "asset": asset, "required": len(needs),
                          "have": len(have), "todo": len(todo), "downloaded": 0,
-                         "missing": len(todo), "bytes": 0, "dryRun": True})
+                         "missing": len(todo), "bytes": 0, "dryRun": True,
+                         **_portrait_report(needs, available)})
             continue
 
         done = run_downloads(http, todo, limit=args.limit)
-        record_manifest(manifest, done.values())
+        # 中断后文件可能已保存、清单还未写入。重试时为已校验的本地文件补登记。
+        downloaded = _available(done.values())
+        available.update(downloaded)
+        record_manifest(manifest, needs, available)
         save_manifest(manifest)
 
-        downloaded = [n for n in done.values()
-                      if (ASSETS / Path(n.local)).is_file()
-                      and (ASSETS / Path(n.local)).stat().st_size > 0]
-        new_bytes = sum((ASSETS / Path(n.local)).stat().st_size for n in downloaded)
-        missing = [n for n in needs if n.local not in have
-                   and not ((ASSETS / Path(n.local)).is_file()
-                            and (ASSETS / Path(n.local)).stat().st_size > 0)]
+        new_bytes = sum(file.stat().st_size for file in downloaded.values())
+        missing = [n for n in needs if n.local not in available]
         row = {
             "scene": sid, "asset": asset,
             "required": len(needs), "have": len(have),
             "downloaded": len(downloaded), "bytes": new_bytes,
             "missing": len(missing),
             "missing_keys": [f"{n.cat}:{n.key}" for n in missing][:60],
+            **_portrait_report(needs, available),
         }
         rows.append(row)
         log(f"  补下 {len(downloaded)} 个 / {human(new_bytes)}"
@@ -1528,9 +1683,9 @@ def all_backgrounds(http: Http, idx: Indexes) -> list[Need]:
         if k.get("nodeType") != "file":
             continue
         name = k["name"]
-        urls = [f"{CDN}/avg/background/{name}.png"]
+        urls = [f"{CDN}/avg/background/{name.lower()}.png"]
         if name.lower() != name:
-            urls.append(f"{CDN}/avg/background/{name.lower()}.png")
+            urls.append(f"{CDN}/avg/background/{name}.png")
         needs.append(Need("background", name, urls, f"background/{name}.png"))
     return needs
 
@@ -1549,26 +1704,55 @@ def all_images(http: Http, idx: Indexes) -> list[Need]:
     return needs
 
 
-def all_audio(idx: Indexes) -> list[Need]:
-    needs = []
-    for name, path in sorted(idx.sound.items()):
-        needs.append(Need("audio", name, [path_to_asset_url(path)],
-                          "audio/" + path[len(AUDIO_ROOT):] + ".mp3"))
-    return needs
+def _audio_needs(idx: Indexes, variables: dict | None = None) -> tuple[list[Need], list[Need]]:
+    """全库保留 CDN 索引，补入剧本指定的目录。按完整路径合并别名及跨目录同名文件。"""
+    if variables is None:
+        variables = _story_variables()
+    paths = {}
+    for index in (idx.sound, idx.music):
+        for name, value in index.items():
+            if path := _audio_path(value):
+                paths.setdefault(path, name)
+    for name, path in story_audio_paths(variables).items():
+        paths.setdefault(path, name)
+    sounds, music = [], []
+    for path, name in sorted(paths.items()):
+        # PlayMusic 也能引用 dialog 下的文件，实际目录决定落盘位置。
+        if path.startswith(AUDIO_ROOT + "music/"):
+            music.append(_audio_need("music", name, path))
+        else:
+            sounds.append(_audio_need("audio", name, path))
+    return sounds, music
 
 
-def all_music(idx: Indexes) -> list[Need]:
-    needs = []
-    for name, path in sorted(idx.music.items()):
-        rel = path[len(AUDIO_ROOT) + len("music/"):]
-        needs.append(Need("music", name, [path_to_asset_url(path)],
-                          f"audio/music/{rel}.mp3"))
-    return needs
+def all_audio(idx: Indexes, variables: dict | None = None) -> list[Need]:
+    return _audio_needs(idx, variables)[0]
 
 
-def all_characters(characters: dict, resolver: Resolver | None = None) -> list[Need]:
-    """character.json 里的全部立绘 PNG（按真实文件去重）。"""
-    return [char_need(image) for _group, image in character_files(characters)]
+def all_music(idx: Indexes, variables: dict | None = None) -> list[Need]:
+    return _audio_needs(idx, variables)[1]
+
+
+def all_characters(characters: dict, resolver: Resolver | None = None, *,
+                   with_expressions: bool = False) -> list[Need]:
+    """全量镜像默认保留原体积。启用可选项后再把独立脸片加入任务。"""
+    bodies = [char_need(image) for _group, image in character_files(characters)]
+    if not with_expressions:
+        return bodies
+    seen = {need.local.lower() for need in bodies}
+    for group, meta in characters.items():
+        if not isinstance(meta, dict):
+            continue
+        for item in meta.get("array") or []:
+            face = portrait_assets.expression_path(meta, item)
+            if not face or not portrait_assets.valid_path(face) or face.lower() in seen:
+                continue
+            if face.split("/")[1].lower() != group.lower():
+                continue
+            seen.add(face.lower())
+            bodies.append(char_need(face.removeprefix("characters/").removesuffix(".png"),
+                                    expression=True))
+    return bodies
 
 
 def _char_report_path() -> Path:
@@ -1601,8 +1785,7 @@ def save_char_missing(needs: list[Need], failures: dict[str, str]) -> dict:
             "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
     for need in needs:
-        dst = ASSETS / Path(need.local)
-        if asset_valid(dst):
+        if need.local not in failures:
             entries.pop(need.local, None)
     up = {k: v for k, v in entries.items() if v.get("upstream_missing")}
     other = {k: v for k, v in entries.items() if not v.get("upstream_missing")}
@@ -1618,15 +1801,13 @@ def save_char_missing(needs: list[Need], failures: dict[str, str]) -> dict:
     return report
 
 
-def _char_progress(needs: list[Need]) -> tuple[int, int, int]:
+def _char_progress(needs: list[Need], available: dict[str, Path]) -> tuple[int, int, int]:
     have = bad = 0
     for need in needs:
-        dst = ASSETS / Path(need.local)
-        if dst.is_file():
-            if asset_valid(dst):
-                have += 1
-            else:
-                bad += 1
+        if need.local in available:
+            have += 1
+        elif (ASSETS / need.local).is_file():
+            bad += 1
     return have, bad, len(needs)
 
 
@@ -1680,17 +1861,15 @@ def run_sample_chars(http: Http, characters: dict, args, manifest: dict) -> dict
 
     抽样按组名等距取，避免老是命中同一批活动；下到的文件直接留在镜像里（不浪费）。
     """
-    files = character_files(characters)
-    groups = sorted(characters)
+    files = all_characters(characters, with_expressions=getattr(args, "with_expressions", False))
+    groups = sorted({need.local.split("/")[1] for need in files})
     n = max(1, args.sample)
     step = max(1, len(groups) // n)
     picked = groups[::step][:n]
     picked_set = set(picked)
-    sample = [(g, p) for g, p in files if g in picked_set]
-    log(f"\n  == 采样 {len(picked)} 组（等距抽组名）/ {len(sample)} 张 PNG ==")
-
-    needs = [char_need(p) for _g, p in sample]
-    before = {n.local for n in needs if asset_valid(ASSETS / Path(n.local))}
+    needs = [need for need in files if need.local.split("/")[1] in picked_set]
+    log(f"\n  == 采样 {len(picked)} 组（等距抽组名）/ {len(needs)} 张 PNG ==")
+    before = {n.local for n in needs if need_file(n)}
     http.stats = Stats()
     t0 = time.monotonic()
     done = run_downloads(http, needs)
@@ -1698,25 +1877,22 @@ def run_sample_chars(http: Http, characters: dict, args, manifest: dict) -> dict
     record_manifest(manifest, done.values())
     save_manifest(manifest)
 
-    sizes: list[int] = []
-    for need in needs:
-        dst = ASSETS / Path(need.local)
-        if asset_valid(dst):
-            sizes.append(dst.stat().st_size)
+    sizes = [file.stat().st_size for n in needs if (file := need_file(n))]
     avg = sum(sizes) / len(sizes) if sizes else 0
     fresh = [n for n in needs if n.local not in before]
-    fresh_ok = [n for n in fresh if asset_valid(ASSETS / Path(n.local))]
-    fresh_bytes = sum((ASSETS / Path(n.local)).stat().st_size for n in fresh_ok)
+    fresh_ok = [file for n in fresh if (file := need_file(n))]
+    fresh_bytes = sum(file.stat().st_size for file in fresh_ok)
     req_rate = len(fresh) / elapsed if fresh else 0.0
     byte_rate = fresh_bytes / elapsed
 
     all_files = len(files)
-    have, bad, total = _char_progress([char_need(p) for _g, p in files])
+    have, bad, total = _char_progress(files, _available(files))
     est = {
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "groups": len(groups),
         "sample_groups": len(picked),
-        "sample_files": len(sample),
+        "sample_files": len(needs),
+        "per_category": per_category(needs),
         "sample_files_ok": len(sizes),
         "sample_avg_bytes": round(avg),
         "sample_median_bytes": sorted(sizes)[len(sizes) // 2] if sizes else 0,
@@ -1768,24 +1944,25 @@ def run_all_chars(http: Http, characters: dict, args, manifest: dict) -> dict:
     分批跑（默认 300 组一批），每批落一次 manifest + 报告；中断后重跑按
     「已存在且校验通过就跳过」接着来。
     """
-    files = character_files(characters)
-    log(f"  立绘清单：{len(characters)} 组 -> {len(files)} 张 PNG（按真实文件去重）")
-    sizes = [p for _g, p in files]
-    need_all = [char_need(p) for p in sizes]
-    have, bad, total = _char_progress(need_all)
+    with_expressions = getattr(args, "with_expressions", False)
+    need_all = all_characters(characters, with_expressions=with_expressions)
+    counts = Counter(n.cat for n in need_all)
+    log(f"  立绘清单：{len(characters)} 组，{counts['character']} 张立绘，"
+        f"{counts['expression']} 张拆分表情（按真实文件去重）")
+    available = _available(need_all)
+    have, bad, total = _char_progress(need_all, available)
     log(f"  本地已有 {have} / {total}（无效 {bad} 个，会重下），待下 {total - have}")
     if args.dry_run:
         for need in need_all:
-            dst = ASSETS / Path(need.local)
-            if not asset_valid(dst):
-                log(f"    character  {need.key:52s} -> {need.local}")
-        return {"dryRun": True, "required": total, "have": have, "todo": total - have}
+            if need.local not in available:
+                log(f"    {need.cat:10s} {need.key:52s} -> {need.local}")
+        return {"dryRun": True, "required": total, "have": have, "todo": total - have,
+                "per_category": per_category(need_all, available)}
 
-    groups = sorted(characters)
-    groups_of: dict[str, list[str]] = defaultdict(list)
-    for gname, img in files:
-        groups_of[gname].append(img)
-
+    groups_of: dict[str, list[Need]] = defaultdict(list)
+    for need in need_all:
+        groups_of[need.local.split("/")[1]].append(need)
+    groups = sorted(groups_of)
     batch_size = max(1, args.batch)
     batches = [groups[i:i + batch_size] for i in range(0, len(groups), batch_size)]
     if args.max_batches > 0:
@@ -1795,10 +1972,13 @@ def run_all_chars(http: Http, characters: dict, args, manifest: dict) -> dict:
 
     report_path = _char_report_path()
     report = load_json_or(report_path, {})
+    # 清掉上次全量扫描结果，途中中断时保留各批次实际进度。
+    report.pop("per_category", None)
     report.update({
         "mode": "all-chars",
         "groups_total": len(groups),
-        "files_total": len(files),
+        "files_total": len(need_all),
+        "with_expressions": with_expressions,
         "configured": {
             "workers": args.workers or DEF_WORKERS,
             "max_workers": args.max_workers or DEF_MAX_WORKERS,
@@ -1809,33 +1989,36 @@ def run_all_chars(http: Http, characters: dict, args, manifest: dict) -> dict:
     })
     rows: list[dict] = []
     totals = Counter()
+    upstream = Counter()
     t_all = time.monotonic()
 
     for bi, batch in enumerate(batches, 1):
-        in_batch = {img for g in batch for img in groups_of.get(g, [])}
-        batch_needs = [char_need(img) for img in sorted(in_batch)]
+        batch_needs = [n for g in batch for n in groups_of[g]]
         log(f"\n---- 批 {bi}/{len(batches)}（{len(batch)} 组 / {len(batch_needs)} 张）----")
         http.stats = Stats()
         t0 = time.monotonic()
-        done = run_downloads(http, batch_needs)
+        done = run_downloads(http, batch_needs, available=available)
         elapsed = time.monotonic() - t0
-        record_manifest(manifest, done.values())
+        available.update(_available(n for n in done.values() if n.local not in available))
+        record_manifest(manifest, done.values(), available)
         save_manifest(manifest)
 
         failures = {}
         for need in batch_needs:
-            dst = ASSETS / Path(need.local)
-            if asset_valid(dst):
+            if need.local in available:
                 continue
             reason = need.note or "not-downloaded"
             failures[need.local] = reason
+            if reason.startswith("404"):
+                upstream[need.cat] += 1
         miss = save_char_missing(batch_needs, failures)
 
-        have_b, bad_b, _ = _char_progress(batch_needs)
+        have_b, bad_b, _ = _char_progress(batch_needs, available)
         row = {
             "batch": bi,
             "groups": len(batch),
             "files": len(batch_needs),
+            "per_category": per_category(batch_needs, available),
             "downloaded": http.stats.ok,
             "skipped": http.stats.skip,
             "missing": http.stats.missing,
@@ -1873,7 +2056,7 @@ def run_all_chars(http: Http, characters: dict, args, manifest: dict) -> dict:
         report["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         atomic_write_json(report_path, report)
 
-    have, bad, total = _char_progress(need_all)
+    have, bad, total = _char_progress(need_all, available)
     run_summary = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "downloaded": totals["downloaded"], "skipped": totals["skipped"],
@@ -1883,6 +2066,7 @@ def run_all_chars(http: Http, characters: dict, args, manifest: dict) -> dict:
         "throttles": http.gate.throttles,
         "batches": rows,
     }
+    report["per_category"] = per_category(need_all, available)
     history = report.get("runs") or []
     history.append(run_summary)
     report["runs"] = history
@@ -1899,6 +2083,7 @@ def run_all_chars(http: Http, characters: dict, args, manifest: dict) -> dict:
     log(f"    限流触发 {http.gate.throttles} 次，当前并发 {http.gate.limit}")
     log(f"    报告 -> {report_path}")
     return {"required": total, "have": have, "missing": total - have,
+            "upstream": dict(upstream), "per_category": report["per_category"],
             "downloaded": totals["downloaded"], "bytes": totals["bytes"],
             "throttles": http.gate.throttles}
 
@@ -1957,12 +2142,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--meta", action="store_true", help="只拉 character.json / metadata.json")
     ap.add_argument("--event", action="append", default=[],
                     help="活动 id（如 act53side），可重复")
+    ap.add_argument("--require-complete", action="store_true", help="下载未补齐时返回失败，供准备页重试")
+    ap.add_argument("--allow-upstream-missing", action="store_true",
+                    help="全库下载时允许所有候选均为 404 的文件，仍报告网络和内容错误")
+    ap.add_argument("--allow-missing-expressions", action="store_true",
+                    help="选章允许先用底图播放，仍在报告里列出未补齐的表情")
     ap.add_argument("--scene", action="append", default=[],
                     help="章节 sceneId（如 ak_activities_act5d0_level_act5d0_01_beg），"
                          "扫描该章剧本只补本地缺的资产；可重复")
     ap.add_argument("--all", action="store_true", help="全量镜像 background/images/audio/music")
     ap.add_argument("--with-characters", action="store_true",
                     help="--all 时连全部立绘一起拉（很占盘，好几 GB）")
+    ap.add_argument("--with-expressions", action="store_true",
+                    help="--all-chars 或 --all --with-characters 同时下载所有拆分表情")
     ap.add_argument("--all-chars", action="store_true",
                     help="只镜像 character.json 里的全部立绘（分批 + 保守限流）")
     ap.add_argument("--sample", type=int, default=0,
@@ -2043,7 +2235,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"用时 {time.monotonic() - t_start:.1f}s"
                 f"（限流触发 {http.gate.throttles} 次，当前并发 {http.gate.limit}）")
             return 0
-        run_all_chars(http, characters, args, manifest)
+        report = run_all_chars(http, characters, args, manifest)
+        missing = report.get("missing", 0)
+        if args.allow_missing_expressions:
+            missing -= report["per_category"].get("expression", {}).get("missing", 0)
+        if args.allow_upstream_missing:
+            count = sum(n for cat, n in report.get("upstream", {}).items()
+                        if not (cat == "expression" and args.allow_missing_expressions))
+            if count:
+                log(f"  上游暂无 {count} 张立绘或表情，缺失清单已保留。")
+            missing -= count
+        if args.require_complete and missing > 0:
+            log("立绘或表情尚未补齐。")
+            return 1
         files, size = dir_size(ASSETS)
         log(f"\n完成：data/assets {files} 个文件 / {human(size)}  "
             f"用时 {time.monotonic() - t_start:.1f}s"
@@ -2068,6 +2272,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"已有 {r.get('have', 0):4d}  新下 {r.get('downloaded', 0):4d}  "
                 f"仍缺 {r.get('missing', 0):3d}  {human(r.get('bytes', 0))}")
         log(f"    合计新下 {n_new} 个 / {human(n_bytes)}，仍缺 {n_miss} 个")
+        missing_faces = sum(r.get("per_category", {}).get("expression", {}).get("missing", 0)
+                            for r in rows)
+        if missing_faces:
+            log(f"    拆分表情缺 {missing_faces} 张，可先用原立绘播放。")
+        blocking = n_miss - missing_faces if args.allow_missing_expressions else n_miss
+        if args.require_complete and (blocking or any(row.get("error") for row in rows)):
+            log("选章演出素材尚未补齐。")
+            return 1
         if not (args.event or args.all):
             files, size = dir_size(ASSETS)
             log(f"\n完成：data/assets {files} 个文件 / {human(size)}  "
@@ -2075,16 +2287,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     # ---- 活动 ----------------------------------------------------------- #
+    if args.event or args.all:
+        variables = _story_variables(fetch_missing=not args.dry_run)
     if args.event:
         idx = Indexes(http)
-        if not idx.load() or args.refresh_index:
+        if args.refresh_index:
             idx.build()
-        else:
-            log(f"  索引：命中缓存（{len(idx.sound)} 音效 / {len(idx.music)} 音乐）")
-            if not idx.ver:
-                idx.load_version()
-
-        resolver = Resolver(characters, idx)
+        resolver = Resolver(characters, idx, variables)
         for event in args.event:
             log(f"\n---- 活动 {event} ----")
             scripts, scripts_missing = fetch_event_scripts(http, event)
@@ -2097,6 +2306,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"char={len(refs.character)} sound={len(refs.sound)} "
                 f"music={len(refs.music)} effect={len(refs.effect)}（去重后）")
 
+            resolver.ensure_audio_index(refs)
             needs = build_needs(refs, resolver)
             log(f"  去重后需要 {len(needs)} 个文件")
             if args.dry_run:
@@ -2133,6 +2343,12 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"    {fname[:-4]:34s} 需求 {row['required']:3d}  "
                     f"已下载 {row['downloaded']:3d}  缺失 {row['missing']:2d}{flag}")
             log(f"    {len(per_chapter)} 章中 {len(per_chapter) - bad_chapters} 章资产齐全")
+            missing = t["missing"]
+            if args.allow_missing_expressions:
+                missing -= cov["per_category"].get("expression", {}).get("missing", 0)
+            if args.require_complete and (missing or scripts_missing):
+                log("活动演出素材尚未补齐。")
+                return 1
 
     # ---- 老 CG 背景（--old-cg）------------------------------------------ #
     if args.old_cg:
@@ -2153,18 +2369,23 @@ def main(argv: list[str] | None = None) -> int:
             if not idx.ver:
                 idx.load_version()
 
-        resolver = Resolver(characters, idx)
+        sounds, music = _audio_needs(idx, variables)
         scopes: list[tuple[str, list[Need]]] = [
             ("background", all_backgrounds(http, idx)),
             ("image", all_images(http, idx)),
-            ("audio", all_audio(idx)),
-            ("music", all_music(idx)),
+            ("audio", sounds),
+            ("music", music),
         ]
         if args.with_characters:
-            scopes.append(("character", all_characters(characters, resolver)))
+            portraits = all_characters(characters, with_expressions=args.with_expressions)
+            for cat in PORTRAITS:
+                scopes.append((cat, [n for n in portraits if n.cat == cat]))
 
+        incomplete = []
         for cat, needs in scopes:
             if not needs:
+                if cat != "expression":
+                    incomplete.append(f"{cat} 索引为空")
                 continue
             log(f"\n---- 全量 {cat} ({len(needs)}) ----")
             work = needs[:args.limit] if args.limit else needs
@@ -2175,6 +2396,19 @@ def main(argv: list[str] | None = None) -> int:
             done = run_downloads(http, work)
             record_manifest(manifest, done.values())
             save_manifest(manifest)
+            if cat == "expression" and args.allow_missing_expressions:
+                continue
+            # done 含失败任务，只有实际校验通过或可靠复用的文件才算成功。
+            st = http.stats
+            if st.missing:
+                log(f"  {cat} 上游暂无 {st.missing} 个文件（所有候选 404）")
+            errors = len(work) - st.ok - st.skip - (st.missing if args.allow_upstream_missing else 0)
+            if errors:
+                incomplete.append(f"{cat} 缺 {errors} 个（下载失败 {st.fail}，损坏 {st.corrupt}）")
+        if incomplete:
+            log("全量下载未补齐，重试会复用已下载文件。" + "，".join(incomplete))
+            if args.require_complete and not args.dry_run:
+                return 1
 
     # ---- 收尾 ----------------------------------------------------------- #
     save_manifest(manifest)

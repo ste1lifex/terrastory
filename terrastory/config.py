@@ -5,9 +5,14 @@
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# 独立运行环境不与 data、模型或主程序的 Python 混放。
+ENGINE_ROOT = (ROOT.parent / "engines" if ROOT.name == "app" and
+               (ROOT.parent / "runtime" / "python").is_dir() else ROOT / "_extra" / "engines")
 
 # ---- 本仓库产物 ----
 DATA = ROOT / "data"
@@ -22,6 +27,7 @@ WEB = ROOT / "web"
 # ---- 外部只读依赖 ----
 COMMUTING = Path("F:/commuting")
 GLM_HOME = COMMUTING / "audiobook_tool" / "_explore" / "overnight_tts"
+GLM_HOME = Path(os.getenv("TERRASTORY_GLM_HOME") or GLM_HOME)
 GLM_CODE = GLM_HOME / "code_glm"
 GLM_WEIGHTS = GLM_HOME / "weights" / "glm_tts"
 PY_GLM = COMMUTING / "envs" / "glm" / "Scripts" / "python.exe"

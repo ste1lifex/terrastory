@@ -6,17 +6,15 @@
 源码树里这些文件一直都在，tests/run_all.py 永远测不出来，所以必须直接打产物。
 
 用法：
-    python tests/test_pack.py --tree F:\\_verify2\\terrastory-portable-full
+    python tests/test_pack.py --tree _pack\\_verify\\terrastory-portable-lite
     python tests/test_pack.py --zip _pack/xxx.zip --work %TEMP%\\ts_pack_test
     python tests/test_pack.py --tree <dir> --only static,api      # 不跑页面
-    python tests/test_pack.py --tree <dir> --data F:\\terrastory\\data
+    python tests/test_pack.py --tree <dir> --data <独立测试库>
     python tests/test_pack.py --tree <dir> --keep                 # 保留现场
 
 说明：
-  * 便携包按设计**不带素材**（data/ 由用户下载）。默认会临时把仓库 data/ 以
-    junction 挂到 `<tree>/app/data`，让页面/演出测试有真实剧情可跑；测完卸载。
-    也可以 `--data DIR` 指定别的素材目录；如果都没有，UI 用例会跳过并说明。
-  * 分片 zip：给 .part1ofN.zip 即可，自动按 part 顺序拼接后解压；缺片会报错。
+  * 默认验证空库的欢迎页和下载管理。显式传 --data DIR 才会临时挂入测试库。
+    自带 app/data 的已运行目录可以用 --allow-run-data 验证。使用专用测试数据。
   * 退出即清理：后端进程/端口、临时解压目录、data junction、Chrome 临时目录；
     成功时删 tests/_artifacts/pack/，失败或 --keep 才保留。
 """
@@ -219,12 +217,17 @@ def mount_data(tree: Path, data_dir: Path) -> dict:
         if os.path.lexists(backup):
             raise RuntimeError(f"备份路径已存在：{backup}")
         os.replace(link, backup)
-    if os.name == "nt":
-        p = run(["cmd", "/c", "mklink", "/J", str(link), str(data_dir)], timeout=60)
-        if p.returncode != 0:
-            raise RuntimeError(f"创建 data junction 失败：{p.stdout} {p.stderr}")
-    else:
-        os.symlink(data_dir, link, target_is_directory=True)
+    try:
+        if os.name == "nt":
+            p = run(["cmd", "/c", "mklink", "/J", str(link), str(data_dir)], timeout=60)
+            if p.returncode != 0:
+                raise RuntimeError(f"创建 data junction 失败：{p.stdout} {p.stderr}")
+        else:
+            os.symlink(data_dir, link, target_is_directory=True)
+    except BaseException:
+        if backup and not os.path.lexists(link):
+            os.replace(backup, link)
+        raise
     log(f"  已挂载素材：{link}  ->  {data_dir}")
     return {"link": link, "backup": backup, "before": before}
 
@@ -267,10 +270,7 @@ def resolve_data_dir(tree: Path, explicit: str | None) -> tuple[Path | None, str
     inside = tree / "app" / "data"
     if (inside / "library" / "catalog.json").is_file():
         return inside, "包内 app/data 已有素材"
-    repo = ROOT / "data"
-    if (repo / "library" / "catalog.json").is_file():
-        return repo, "便携包不带素材，临时挂载仓库 data/ 做页面/演出验证"
-    return None, "没有可用素材（包内没有，仓库也没有）"
+    return None, "空库首启（可用 --data 指定独立测试库）"
 
 
 # ------------------------------------------------------------------ 静态检查
@@ -316,12 +316,21 @@ def static_checks(tree: Path, zip_notes: list[str], allow_run_data: bool) -> Non
     def c_imports():
         if not py.is_file():
             raise AssertionError(f"没有包内 Python：{py}")
-        code = "import %s; print('ok')" % ", ".join(DEPENDENCIES)
+        metadata = json.loads((tree / "PACK_INFO.json").read_bytes())
+        lite = metadata["edition"] == "lite"
+        deps = [m for m in DEPENDENCIES if not lite or m not in ("torch", "transformers")]
+        code = "import %s; print('ok')" % ", ".join(deps)
+        if lite:
+            lock = json.loads((tree / "app/terrastory/engine-glm.json").read_bytes())
+            assert lock["engine"] == "glm" and lock["parts"] and all(
+                len(p["sha256"]) == 64 and p["bytes"] > 0 for p in lock["parts"])
+            code += ("; import importlib.util as u; "
+                     "assert not any(u.find_spec(m) for m in ('torch','transformers','torchaudio','scipy'))")
         p = run([str(py), "-c", code], timeout=600)
         if p.returncode != 0:
             tail = "\n".join((p.stderr or p.stdout).strip().splitlines()[-8:])
             raise AssertionError("包内 Python import 失败：\n" + tail)
-        return "requests/urllib3/fastapi/uvicorn/numpy/soundfile/pypinyin/torch/transformers"
+        return "/".join(deps)
 
     def c_oss():
         oss = app / "pipeline" / "oss"
@@ -492,15 +501,18 @@ def run_ui(backend: PackBackend, artifacts: Path, keep: bool, data_mounted: bool
     if not node:
         skip("前端页面（真浏览器）", "没有 node")
         return {"ok": True, "skipped": True, "reason": "没有 node"}
-    if not data_mounted:
-        skip("前端页面（真浏览器）", "没有素材可挂载；包本身不含 data/，页面/演出无法端到端验证")
-        return {"ok": True, "skipped": True, "reason": "no data"}
     cmd = [node, str(HERE / "test_ui.mjs"), "--base-url", backend.base_url,
            "--artifacts", str(artifacts / "ui")]
     if keep:
         cmd.append("--keep")
-    log("  跑 5 页 + 演出端到端（真 Chrome + CDP）…")
-    p = run(cmd, timeout=900)
+    env = os.environ.copy()
+    if data_mounted:
+        env["TS_PINYIN_INDEX"] = str(backend.tree / "app" / "data" / "pinyin_index.json.gz")
+    else:
+        env.pop("TS_PINYIN_INDEX", None)
+        cmd.append("--empty")
+    log("  已有内容与演出回归" if data_mounted else "  空库首启、下载管理")
+    p = run(cmd, timeout=900, env=env)
     out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
     log(out)
     m = re.search(r"^##TS_UI_RESULT##(.*)$", out, re.M)
@@ -544,13 +556,16 @@ def main() -> int:
     ap.add_argument("--tree", help="已解压的包目录")
     ap.add_argument("--zip", help="包 zip（分片给 part1ofN 即可，自动拼接）")
     ap.add_argument("--work", help="解压用临时目录（默认系统临时目录，自动清理）")
-    ap.add_argument("--data", help="素材目录（默认包内 app/data，其次仓库 data/）")
+    ap.add_argument("--empty", action="store_true", help="模拟空库首启，不挂载已有素材目录")
+    ap.add_argument("--data", help="显式指定独立测试库，默认仅使用包内已有内容")
     ap.add_argument("--only", default="static,api,ui", help="static,api,ui（逗号分隔）")
     ap.add_argument("--keep", action="store_true", help="保留解压目录/截图/日志/Chrome 临时目录")
     ap.add_argument("--allow-run-data", action="store_true",
                     help="允许 app/data 里有运行期残留文件（测「运行过的目录」时用）")
     args = ap.parse_args()
 
+    if args.empty and args.data:
+        ap.error("--empty 与 --data 不能同时使用")
     if bool(args.tree) == bool(args.zip):
         log("需要且只能指定一个：--tree 或 --zip")
         return 2
@@ -609,13 +624,13 @@ def main() -> int:
         data_why = ""
         if any(s in ("api", "ui") for s in selected):
             try:
-                data_dir, data_why = resolve_data_dir(tree, args.data)
+                data_dir, data_why = (None, "空库验收") if args.empty else resolve_data_dir(tree, args.data)
             except Exception as e:  # noqa: BLE001
+                CHECKS.append({"name": "素材解析", "ok": False, "detail": str(e)})
                 log(f"[FAIL] 素材解析：{e}")
-                data_dir = None
-                data_why = str(e)
+                return 1
 
-        if "api" in selected:
+        if "api" in selected or "ui" in selected:
             log("\n--- 包内后端 / API")
             if not (tree / "runtime" / "python" / "python.exe").is_file():
                 check("包内后端 /api/health", lambda: (_ for _ in ()).throw(AssertionError("包内 Python 不存在")))
@@ -624,16 +639,19 @@ def main() -> int:
                     try:
                         data_info = mount_data(tree, data_dir)
                     except Exception as e:  # noqa: BLE001
+                        CHECKS.append({"name": "挂载素材", "ok": False, "detail": str(e)})
                         log(f"[FAIL] 挂载素材失败：{e}")
+                        return 1
                 elif data_dir is not None:
                     log(f"  素材：{data_dir}（{data_why}）")
                 else:
-                    log(f"  [注意] 没有素材可挂载：{data_why}（只验证静态接口）")
+                    log(f"  [注意] 没有素材可挂载：{data_why}（验证空库入口）")
                 backend = PackBackend(tree, ARTIFACTS / "server.log")
                 try:
                     backend.start()
                     log(f"  包内后端：{backend.base_url}（pid {backend.pid}）")
-                    api_checks(backend, data_dir is not None)
+                    if "api" in selected:
+                        api_checks(backend, data_dir is not None)
                 except Exception as e:  # noqa: BLE001
                     CHECKS.append({"name": "包内后端启动", "ok": False, "detail": str(e)})
                     log(f"[FAIL] 包内后端启动  — {e}")

@@ -2,13 +2,8 @@
 # -*- coding: utf-8 -*-
 """泰拉故事 便携版 · 自检 —— 双击 `TerraStory.exe --check`（或 check.bat）运行。
 
-检查五件事，最后给一句结论：
-
-  1. 内置 Python 是否真的「自带」（不借用系统 Python）
-  2. 依赖是否都能 import
-  3. `app.py` 能不能被 uvicorn 载入，能不能真的起来一个后端（/api/health）
-  4. 素材完整度（data/ 的七块：剧情库/立绘/音色/演出表/两个索引/缩略图）
-  5. 显卡（nvidia-smi / torch.cuda）与 Electron 运行时
+检查安装包、内置 Python、应用依赖、后端、按需内容和写入权限。
+独立配音环境只读本地文件标记。不会加载推理库或调用显卡。
 
 任何一项失败都会打印「怎么修」，不会甩 traceback。
 退出码 0 = 可以用；1 = 有问题。
@@ -23,10 +18,8 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent      # 包根
 APP = ROOT / "app"
@@ -98,10 +91,16 @@ def check_pack_parts() -> None:
     info = {}
     try:
         info = json.loads((ROOT / "PACK_INFO.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         warn("没有 PACK_INFO.json（调试树或旧包），跳过分片检查")
         return
-    parts = int(info.get("parts") or 0)
+    except (OSError, ValueError):
+        fail("无法读取安装包清单", "将完整压缩包解压到新目录")
+        return
+    parts = info.get("parts", 0) if isinstance(info, dict) else None
+    if type(parts) is not int or parts < 0:
+        fail("安装包清单中的分片数无效", "将完整压缩包解压到新目录")
+        return
     idx = info.get("part_index")
     ver = info.get("version") or "?"
     if parts <= 1:
@@ -149,7 +148,7 @@ def check_python() -> None:
     # 环境变量残留
     for k in ("PYTHONHOME", "PYTHONPATH"):
         v = (os.environ.get(k) or "").strip()
-        if v:
+        if v and not (k == "PYTHONPATH" and os.path.normcase(v) == os.path.normcase(str(APP))):
             warn(f"环境里带着 {k}={v}（可能影响其它程序，但不影响本包）")
 
 
@@ -163,7 +162,6 @@ DEPS = [
     ("pypinyin", "拼音搜索"),
     ("soundfile", "音频读写"),
 ]
-OPTIONAL = [("torch", "配音（torch）"), ("transformers", "配音（transformers）")]
 
 
 def check_deps() -> None:
@@ -173,15 +171,22 @@ def check_deps() -> None:
             ok(f"{mod:<14} {what}")
         else:
             fail(f"缺 {mod}（{what}）", "包不完整，重新解压全部压缩包")
-    has_torch = True
-    for mod, what in OPTIONAL:
-        if importlib.util.find_spec(mod) is not None:
-            ok(f"{mod:<14} {what}")
+    try:
+        from terrastory import engines
+        engine = engines.ACTIVE
+        if engine.installed():
+            ok(f"检测到独立的 {engine.title} 配音环境")
+        elif engine.python():
+            ok(f"检测到兼容的 {engine.title} 配音环境")
         else:
-            has_torch = False
-            warn(f"没有 {mod} —— 阅读/演出/搜索照常用，**配音不可用**")
-    if not has_torch:
-        print("      （lite 版本来就不含 torch；要配音请换 full 版）")
+            print("  未安装配音环境。阅读、演出和搜索均可使用。")
+            return
+        if engine.model.ready():
+            ok("配音模型文件已就绪（未运行推理）")
+        else:
+            print("  配音模型尚未就绪，可在下载管理中按需安装。")
+    except (ImportError, OSError, ValueError) as exc:
+        warn(f"无法核对可选配音组件（{exc}）")
 
 
 # ---------------------------------------------------------------- 3. 后端
@@ -208,7 +213,8 @@ def check_app(serve: bool = True) -> None:
         fail(f"缺 {APP / 'app.py'}", "包不完整，重新解压全部压缩包")
         return
     for rel in ("web/index.html", "terrastory/config.py", "pipeline/bootstrap.py",
-                "desktop/main.js"):
+                "desktop/main.js", "desktop/library-index.js", "desktop/portrait-assets.js", "terrastory/portrait_assets.py",
+                "web/welcome.html", "web/sim/host.html", "web/sim/sim-faces.js"):
         if not (APP / rel).is_file():
             fail(f"缺 app/{rel}", "包不完整，重新解压全部压缩包")
     # 只 import 不跑服务
@@ -279,113 +285,51 @@ def check_app(serve: bool = True) -> None:
 
 
 # ---------------------------------------------------------------- 4. 素材
-BLOCKS = [
-    ("剧情库", ["library/catalog.json", "library/scene", "library/media"]),
-    ("立绘与音频", ["assets/character.json", "assets/manifest.json",
-                    "assets/characters", "assets/background", "assets/images"]),
-    ("参考音色", ["voices"]),
-    ("演出数据", ["sim/sim-data.json"]),
-    ("搜索索引", ["search_index.json.gz", "search_index.meta.json"]),
-    ("拼音索引", ["pinyin_index.json.gz", "pinyin_index.meta.json",
-                  "voices/name_map.json"]),
-    ("立绘缩略图", ["thumbs/index.json"]),
-]
-
-
 def check_data() -> None:
-    h("④ 素材（data/）")
-    if not DATA.is_dir():
-        warn(f"还没有 {DATA}（第一次用请双击 TerraStory.exe 点「开始下载」，或跑 prepare.bat）")
-        pending.append("素材还没下载")
-        return
-    total_b = total_f = 0
-    missing = []
-    for name, keys in BLOCKS:
-        f = b = 0
-        miss = [k for k in keys if not (DATA / k).exists()]
-        for k in keys:
-            ff, bb = dsize(DATA / k)
-            f += ff
-            b += bb
-        total_f += f
-        total_b += b
-        if miss:
-            missing.append((name, miss))
-            print(f"  {BAD} {name:<10} 缺 {', '.join(miss)}")
-        else:
-            extra = ""
-            if name == "剧情库":
-                extra = f"· {len(list((DATA / 'library' / 'scene').glob('*.json')))} 章"
-            elif name == "参考音色":
-                extra = f"· {len(list((DATA / 'voices').glob('*.wav')))} 条"
-            elif name == "立绘与音频":
-                extra = (f"· {len(list((DATA / 'assets' / 'characters').glob('*')))} 组立绘")
-            elif name == "立绘缩略图":
-                extra = f"· {len(list((DATA / 'thumbs').glob('*.webp')))} 张"
-            print(f"  {OK} {name:<10} {human(b):>10}  {f:>6} 个文件 {extra}")
-    print(f"  ---- 合计 {human(total_b)} / {total_f} 个文件")
-    if missing:
-        names = ",".join({"剧情库": "library", "立绘与音频": "assets",
-                          "参考音色": "voices", "演出数据": "simdata",
-                          "搜索索引": "search_index",
-                          "拼音索引": "pinyin_index",
-                          "立绘缩略图": "thumbs"}[n] for n, _ in missing)
-        pending.append("素材还没下载")
-        print()
-        print(f"  → 双击 TerraStory.exe 点「开始下载」补齐（或：prepare.bat --only {names}）")
-    audio_f, audio_b = dsize(DATA / "audio")
-    if audio_f:
-        print(f"  另：data/audio {human(audio_b)}（{audio_f} 个已生成配音，属产物）")
-
-
-# ---------------------------------------------------------------- 5. 硬件
-def check_hardware() -> None:
-    h("⑤ 显卡与 Electron")
-    smi = shutil.which("nvidia-smi") or str(
-        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe")
-    try:
-        p = subprocess.run(
-            [smi, "--query-gpu=name,memory.total,driver_version",
-             "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=15)
-        if p.returncode == 0 and (p.stdout or "").strip():
-            for line in p.stdout.strip().splitlines():
-                ok(f"NVIDIA: {line.strip()}")
-        else:
-            warn("没检测到 NVIDIA 显卡（没有也能阅读/演出/搜索；配音会很慢或不可用）")
-    except (OSError, subprocess.SubprocessError):
-        warn("没有 nvidia-smi（没有 NVIDIA 显卡的话不影响阅读）")
-    if importlib.util.find_spec("torch") is not None:
-        try:
-            import torch  # noqa: PLC0415
-            if torch.cuda.is_available():
-                ok(f"torch.cuda 可用：{torch.cuda.get_device_name(0)} "
-                   f"({torch.cuda.get_device_properties(0).total_memory / 1024 ** 3:.1f} GB)")
-                ok("torch 的 wheel 自带 CUDA 运行时（不需要装 CUDA Toolkit）；"
-                   "用的是系统里较新的 NVIDIA 驱动")
-            else:
-                warn("torch 装了但 CUDA 不可用（配音会退回 CPU，很慢）")
-                print("      → 先更新 NVIDIA 驱动（torch 的 wheel 自带 CUDA 运行时，"
-                      "不用装 CUDA Toolkit）")
-                print("      → 更新后仍不行，多半是显卡太旧（这个 wheel 是 cu126，需要 Maxwell 之后的型号）")
-        except Exception as e:  # noqa: BLE001
-            warn(f"import torch 失败：{e!r}")
-    if ELECTRON.is_file():
-        ok("Electron 运行时在")
+    """按需下载没有统一的全库完成门槛。这里只检查入口，不递归扫描数万张图片。"""
+    h("④ 本机内容")
+    catalog = DATA / "library/catalog.json"
+    if not catalog.is_file():
+        pending.append("尚未获取目录")
+        print("  尚未获取剧情目录。请在欢迎页获取目录。")
     else:
-        fail(f"缺 {ELECTRON}", "包不完整，重新解压全部压缩包")
-    # 目录可写（首次 import / 生成音频都要写盘）
+        try:
+            rows = json.loads(catalog.read_bytes())
+            if not isinstance(rows, list) or not any(isinstance(r, dict) and r.get("id") for r in rows):
+                raise ValueError
+            ok(f"目录共 {len(rows)} 条")
+        except (OSError, ValueError, RecursionError):
+            warn("无法读取剧情目录。请在下载管理中重新获取目录，已保存的作品会保留。")
+    count = sum(1 for f in (DATA / "library/scene").glob("*.json") if f.is_file())
+    print(f"  已保存正文 {count} 章。可在故事详情按章下载正文或演出。")
+    if (DATA / "sim/sim-data.json").is_file():
+        ok("演出索引已生成，可在章节详情检查所需立绘和表情")
+    else:
+        print("  尚未生成演出索引，下载章节演出时会自动生成。")
+    if not (DATA / "search_index.json.gz").is_file():
+        print("  正文搜索索引未就绪。下载正文后会按需建立。")
+
+
+def check_desktop() -> None:
+    h("⑤ 桌面端与安装目录")
+    if ELECTRON.is_file():
+        ok("Electron 运行时已就绪")
+    else:
+        fail(f"缺 {ELECTRON}", "请重新解压完整安装包")
     try:
-        probe = ROOT / ".write_probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        ok("包目录可写")
+        # 不能覆盖用户已有的固定文件名，包括过去检查时使用的 .write_probe。
+        with tempfile.NamedTemporaryFile(dir=ROOT, prefix=".ts_check_"):
+            pass
+        ok("安装目录可写")
     except OSError as e:
-        fail(f"包目录不可写（{e}）", "别放在 C:\\Program Files 这类只读位置")
+        fail(f"安装目录不可写（{e}）", "请解压到有写入权限的文件夹")
 
 
 # ---------------------------------------------------------------- main
 def main(argv: list[str]) -> int:
+    fails.clear()
+    pending.clear()
+    warns.clear()
     serve = "--no-serve" not in argv
     print("=" * 66)
     print("  泰拉故事 · 便携版自检")
@@ -394,11 +338,12 @@ def main(argv: list[str]) -> int:
     print(f"  时间 : {time.strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"  磁盘 : 可用 {human(shutil.disk_usage(str(ROOT)).free)}")
 
+    check_pack_parts()
     check_python()
     check_deps()
     check_app(serve=serve)
     check_data()
-    check_hardware()
+    check_desktop()
 
     print()
     print("=" * 66)
@@ -409,20 +354,18 @@ def main(argv: list[str]) -> int:
             print(f"    {BAD} {f}")
         print("=" * 66)
         return 1
+    print("  结论：程序本体检查通过，可启动 TerraStory.exe。")
     if pending:
-        print("  结论：程序本体正常（Python/依赖/后端/显卡都过了）")
-        print(f"       只是素材还没下载 —— 双击 TerraStory.exe 点「开始下载」即可（约 12 GB）。")
-        if warns:
-            print(f"       另有 {len(warns)} 条提醒，见上面 ⚠️")
-        print("=" * 66)
-        return 0
-    print(f"  结论：全部正常，双击 TerraStory.exe 就开始用"
-          + (f"（{len(warns)} 条提醒，见上面 ⚠️）" if warns else ""))
+        print("  初次使用可先获取目录，之后按章下载。")
+    if warns:
+        print(f"  另有 {len(warns)} 条提醒，请查看上文。")
     print("=" * 66)
     return 0
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     try:
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:

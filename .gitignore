@@ -35,7 +35,7 @@ desktop/node_modules/
 _pack/
 pack/_cache/
 
-# 开发过程截图（不入库；仓库里只保留 docs/preview/ 下 4 张精选图）
+# 仓库只保留 docs/preview/ 下的 README 截图，开发过程截图留在本机
 docs/screenshots/
 docs/_shots/
 
@@ -43,3 +43,6 @@ docs/_shots/
 DELIVERY.md
 PLAN.md
 docs/reference/
+
+# 构建时生成的导航快照
+/terrastory/catalog-lite.json.gz

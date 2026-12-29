@@ -5,7 +5,7 @@ r"""泰拉故事 —— Windows 便携整合包构建脚本（可重复执行 / 
 产物全部落在仓库根的 `_pack/`（已 gitignore，不入库）：
 
     _pack/
-      terrastory-portable-full/            解压即用的目录树
+      terrastory-portable-lite/            解压即用的目录树
         TerraStory.exe                     唯一入口（PyInstaller onedir 启动器）
         _internal\\                         启动器自身依赖
         VERSION                            版本号单一来源（仓库根 VERSION）
@@ -14,19 +14,19 @@ r"""泰拉故事 —— Windows 便携整合包构建脚本（可重复执行 / 
         app\                               我们的代码（app.py / terrastory / web / pipeline / desktop）
         tools\selfcheck.py                 自检脚本本体
         tools\*.bat                      命令行排障脚本（check/stop/prepare/start/download-model）
-      terrastory-portable-full-v<VERSION>.zip（默认单文件，网盘分发用；
+      terrastory-portable-lite-v<VERSION>.zip（默认单文件，网盘分发用；
                                            文件名带版本号。GitHub 发版可
                                            --split-cap-gb 1.90 切分，最后一片带 PART2.ok）
       RELEASE_NOTES_v<VERSION>.md
       SHA256SUMS.txt
-      build-result.json / build-result-full.json
+      build-result.json / build-result-lite.json
 
 用法：
-    python pack/build_pack.py --edition full            # 建树 + 编 exe + 校验 + 打包
-    python pack/build_pack.py --edition full --no-zip   # 只建树 + 编 exe + 校验
-    python pack/build_pack.py --edition full --skip-exe # 不编启动器（调打包流程用）
+    python pack/build_pack.py                           # 建树 + 编 exe + 校验 + 打包
+    python pack/build_pack.py --edition lite --no-zip   # 只建树 + 编 exe + 校验
+    python pack/build_pack.py --edition lite --skip-exe # 不编启动器（调打包流程用）
     python pack/build_pack.py --launcher-only           # 只重编 exe 塞进已有目录树
-    python pack/build_pack.py --edition lite            # lite 只用于调试打包流程
+    python pack/build_pack.py --edition lite            # 默认发行版，配音环境按需安装
 
 打包前闸门（2025-12-04 起）：
     只要仓库里有 `tests/run_all.py`，打包前会先跑 `tests/run_all.py --only static,api`
@@ -37,7 +37,7 @@ r"""泰拉故事 —— Windows 便携整合包构建脚本（可重复执行 / 
     zip 写完后会跑 `tests/test_pack.py --zip <第一片>`：解压 → **包内 Python** import
     → 包内后端 /api/health → 5 个页面 + 演出端到端。源码里存在、只有包里会缺的东西
     （urllib3 / pipeline/oss）在这一步才会暴露；不通过整次构建失败。
-    `--skip-pack-test` 临时绕过（只对 full 版生效）。
+    `--skip-pack-test` 临时绕过。
 
 关键约定：
   * **入口是一个 exe**：`TerraStory.exe` 由 `pack/launcher.py` 用 PyInstaller onedir
@@ -211,14 +211,28 @@ SMOKE_MODULES = [
 # 拉进来会连带 ctranslate2(67MB)+av(68MB)+onnxruntime(43MB) ≈ 180MB。
 SMOKE_OPTIONAL = {"faster_whisper": "仅 pipeline/fetch_endfield_voices.py 用到，不随包"}
 
-# app/ 里随包的代码（白名单，绝不整目录搬）
-APP_FILES = ["app.py"]
-APP_PY_DIRS = ["terrastory"]
-APP_WEB_DIRS = ["web"]
+# 代码只收这些目录的直接子文件，拒绝子目录中的试验产物。图片、字体、
+# 序列化数据和引擎依赖单独逐项列举，不能通过往 web 里放图改变发行内容。
+SOURCE_DIRS = {
+    "terrastory": (".py",),
+    "web": (".js", ".css", ".html"),
+    "web/sim": (".js", ".css", ".html"),
+}
+APP_FILES = {
+    "app.py", "terrastory/engine-glm.json", "web/sim/char-local.json",
+    "web/fonts/NotoSansHans-Medium.woff2",
+    "web/terrastory-icon.svg", "web/terrastory-icon.ico", "web/terrastory-icon.png",
+}
+OSS_FILES = (
+    "arknights-scenario.css", "jquery.min.js", "krliov.toolbox.js", "preloadjs.min.js",
+    "sim-voice.js", "sim-voice-selftest.js", "Widget_ScenarioSimulator.raw",
+    "fonts/NotoSans.ttf", "ui/ui_bug_report.png", "ui/ui_fullscreen.png",
+    "ui/ui_playback.png", "ui/ui_playback_all.png", "ui/ui_speaker.png",
+)
 # pipeline/ 只带「运行时会用到」的：首启下载 + 索引 + 数据表
 PIPELINE_FILES = [
     "bootstrap.py",
-    "fetch_library.py", "fetch_assets.py", "fetch_voices.py",
+    "fetch_library.py", "catalog_fallback.py", "story_fallback.py", "fetch_assets.py", "fetch_voices.py",
     "fetch_reserved_voices.py",   # 旁白/NPC 参考音色（从公共仓 seed 下载）
     "build_search_index.py", "build_pinyin_index.py", "build_thumbs.py",
     "build_sim_data.py", "build_name_map.py",
@@ -228,7 +242,7 @@ PIPELINE_FILES = [
 ]
 # pipeline/ 里「有了就带上、没有也不报错」的文件（给并行开发的新脚本用）
 OPTIONAL_PIPELINE_FILES: list[str] = []     # 预留给并行开发中的新脚本
-DESKTOP_FILES = ["main.js", "preload.js", "launch.js", "package.json"]
+DESKTOP_FILES = ["main.js", "audio-index.js", "library-index.js", "portrait-assets.js", "preload.js", "launch.js", "package.json"]
 
 # VC++ 运行库：干净系统缺 msvcp140 会导致 import torch（甚至 pydantic_core）失败
 VC_DLLS = ["msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
@@ -327,6 +341,12 @@ REQUIRED = [
     "app/terrastory/config.py",
     "app/terrastory/library.py",
     "app/web/index.html",
+    "app/web/welcome.html",
+    "app/web/setup.js",
+    "app/web/setup.html",
+    "app/web/shelf.js",
+    "app/web/landscape.js",
+    "app/web/shelf.css",
     "app/web/terrastory-icon.svg",
     "app/web/terrastory-icon.png",
     "app/web/terrastory-icon.ico",
@@ -336,13 +356,17 @@ REQUIRED = [
     "app/pipeline/oss/arknights-scenario.css",
     "app/pipeline/bootstrap.py",
     "app/pipeline/fetch_library.py",
-    "app/pipeline/fetch_assets.py",
+    "app/terrastory/engine-glm.json", "app/terrastory/runtime_install.py",
+    "app/terrastory/engines.py", "app/pipeline/fetch_assets.py",
     "app/pipeline/fetch_voices.py",
     "app/pipeline/fetch_reserved_voices.py",
     "app/pipeline/fetch_story_text.py",
     "app/pipeline/build_search_index.py",
     "app/desktop/main.js",
     "app/desktop/preload.js",
+    "app/desktop/audio-index.js",
+    "app/desktop/library-index.js",
+    "app/desktop/portrait-assets.js", "app/terrastory/portrait_assets.py", "app/web/sim/sim-faces.js",
     "app/desktop/package.json",
     "tools/selfcheck.py",
     "VERSION",
@@ -350,7 +374,7 @@ REQUIRED = [
     "_internal/base_library.zip",
     "tools/start.bat", "tools/prepare.bat", "tools/download-model.bat",
     "tools/check.bat", "tools/stop.bat",
-    "README.txt",
+    "README.txt", "NOTICE.txt",
 ]
 
 
@@ -408,88 +432,116 @@ def clean_build_residue(edition: str) -> None:
         log(f"  清理构建残留：{', '.join(removed)}（不参与打包）")
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _tree_members(tree: Path):
+    """只列实体文件和目录。先拒绝重解析点，不能让遍历或清理跨出构建树。"""
+    if _linked(tree):
+        die(f"构建目录不能是链接：{tree}")
+    pending = [tree]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                directory = stat.S_ISDIR(info.st_mode)
+                if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or not (directory or stat.S_ISREG(info.st_mode))):
+                    die(f"拒绝链接或特殊文件：{entry.path}")
+                path = Path(entry.path)
+                if directory:
+                    pending.append(path)
+                yield path.relative_to(tree).as_posix(), directory
+
+
 def purge_user_content(tree: Path) -> dict:
-    """删掉构建树里可能出现的用户内容：data/、data/audio、日志、缓存、非 runtime 音频。"""
+    """仅清理构建期间自动产生的目录。散落的用户文件交给后面的校验拦截。"""
     removed_dirs = []
-    removed_files = 0
     for rel in PURGE_DIRS:
-        p = tree / rel
+        p = _plain_path(tree, rel)
         if p.is_dir():
-            n = count_files(p)
-            shutil.rmtree(p, ignore_errors=True)
+            n = sum(not directory for _, directory in _tree_members(p))
+            shutil.rmtree(p)
             removed_dirs.append(f"{rel}/（{n} 个文件）")
-    for base, dirs, names in os.walk(tree):
-        rel_base = Path(base).relative_to(tree).as_posix()
-        if rel_base == "runtime" or rel_base.startswith("runtime/"):
-            dirs[:] = []
-            continue
-        for f in names:
-            if Path(f).suffix.lower() in AUDIO_EXTS:
-                try:
-                    (Path(base) / f).unlink()
-                    removed_files += 1
-                except OSError:
-                    pass
-    if removed_dirs or removed_files:
-        log("  清理树内用户内容："
-            + ", ".join(removed_dirs + ([f"{removed_files} 个音频文件"]
-                                        if removed_files else [])))
-    return {"dirs": removed_dirs, "audio_files": removed_files}
+    if removed_dirs:
+        log("  清理运行残留：" + ", ".join(removed_dirs))
+    return {"dirs": removed_dirs, "audio_files": 0}
+
+
+# 目录树和压缩包使用相同规则。运行库是独立的第三方依赖，不能套用 app 的源码规则。
+ROOT_FILES = {
+    "VERSION", EXE_NAME, "README.txt", "LICENSE.txt", "NOTICE.txt", "Apache-2.0.txt", "PACK_INFO.json", "PART2.ok",
+    "tools/selfcheck.py", "tools/start.bat", "tools/check.bat", "tools/stop.bat",
+    "tools/prepare.bat", "tools/download-model.bat",
+}
+PRIVATE_NAMES = {
+    "creations", ".drafts", ".history", "screenshots", "_artifacts", "_probe", "_pack",
+    "_github", ".git", "local-profile", "engines", "node_modules",
+}
+MEDIA_SUFFIXES = {".png", ".webp", ".gif", ".bmp", ".jpg", ".jpeg", ".svg", ".ico",
+                  ".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".webm", ".mp4",
+                  ".avi", ".mkv", ".mov", ".m4v"}
+
+
+def _release_allowed(rel: str, directory: bool = False) -> bool:
+    parts = rel.split("/")
+    if ("\\" in rel or ":" in rel or any(not part or part.endswith((".", " "))
+                                         or part.casefold() in PRIVATE_NAMES for part in parts)):
+        return False
+    if rel.startswith(("runtime/python/", "runtime/electron/", "_internal/")):
+        if directory:
+            return True
+        suffix = Path(rel).suffix.lower()
+        if suffix in {".tstory", ".part", ".tmp", ".bak", ".log"}:
+            return False
+        # 第三方 wheel 中可能含图标、音频格式单测样本等运行库文件。
+        return suffix not in MEDIA_SUFFIXES or rel.startswith("runtime/python/Lib/site-packages/")
+    if directory:
+        return rel in ("tools", "app", "runtime", "runtime/python", "runtime/electron", "_internal") or (
+            rel.startswith("app/") and (rel[4:] in SOURCE_DIRS or
+                                        any(p.startswith(rel[4:] + "/") for p in _app_fixed_files())))
+    if rel.startswith("app/"):
+        return (rel == "app/terrastory/catalog-lite.json.gz" or
+                _source_allowed(rel[4:]) or rel[4:] in _app_fixed_files())
+    return rel in ROOT_FILES
 
 
 def audit_user_content(tree: Path) -> dict:
-    """断言包树里没有任何素材/生成物/日志/非 runtime 音频。"""
-    hits: list[str] = []
-    for rel in PURGE_DIRS:
-        if (tree / rel).exists():
-            hits.append(rel + "/")
-    for base, dirs, names in os.walk(tree):
-        rel_base = Path(base).relative_to(tree).as_posix()
-        if rel_base == "runtime" or rel_base.startswith("runtime/"):
-            dirs[:] = []
-            continue
-        for f in names:
-            p = Path(base) / f
-            rel = p.relative_to(tree).as_posix()
-            if rel.startswith(PURGE_PREFIXES):
-                hits.append(rel)
-            elif p.suffix.lower() in AUDIO_EXTS:
-                hits.append(rel)
-    info = {"ok": not hits, "files": len(hits), "hits": hits[:10]}
-    log(f"  用户内容/音频断言: {'✅ 0 个' if info['ok'] else '❌ ' + str(len(hits)) + ' 个'}")
-    for h in info["hits"]:
-        log(f"    ✗ {h}")
-    if not info["ok"]:
-        die("包内出现素材/生成物/音频（本地配音章节一律不许进包）：\n  "
-            + "\n  ".join(info["hits"][:10])
-            + "\n  这些内容应该在 app/data 之外，构建树里出现即视为污染。")
-    return info
+    hits = [rel for rel, directory in _tree_members(tree) if not _release_allowed(rel, directory)]
+    if hits:
+        die("发现未获准发布的文件或目录：\n  " + "\n  ".join(hits[:10]))
+    log("  构建树内容校验通过")
+    return {"ok": True, "files": 0, "hits": []}
 
 
 def audit_zip_contents(zips: list[dict]) -> dict:
-    """打完 zip 再复核一遍：条目名里不许有 data/、日志、非 runtime 音频。"""
-    hits: list[str] = []
+    """只读取每一片的目录项，复核路径、大小写冲突及链接。"""
     for z in zips:
-        path = OUT / z["name"]
+        name = z["name"]
+        if Path(name).name != name:
+            die("压缩包名称无效")
+        path = _plain_path(OUT, name)
+        seen = set()
         try:
             with zipfile.ZipFile(path) as zf:
-                for name in zf.namelist():
-                    rel = name.split("/", 1)[1] if "/" in name else name
-                    if rel.startswith(PURGE_PREFIXES):
-                        hits.append(f"{z['name']}:{rel}")
-                    elif (Path(rel).suffix.lower() in AUDIO_EXTS
-                          and not rel.startswith("runtime/")):
-                        hits.append(f"{z['name']}:{rel}")
+                for entry in zf.infolist():
+                    prefix, _, rel = entry.filename.partition("/")
+                    directory = entry.is_dir()
+                    if directory:
+                        rel = rel[:-1]
+                    key = rel.casefold()
+                    if (prefix not in ("terrastory-portable-lite", "terrastory-portable-full")
+                            or not _release_allowed(rel, directory)
+                            or stat.S_ISLNK(entry.external_attr >> 16)
+                            or entry.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            or key in seen):
+                        die(f"拒绝发布压缩包条目：{name} / {entry.filename}")
+                    seen.add(key)
         except (OSError, zipfile.BadZipFile) as exc:
             die(f"复核 zip 失败：{path}（{exc}）")
-    info = {"ok": not hits, "files": len(hits), "hits": hits[:10]}
-    log(f"  zip 内容复核（无素材/配音/日志）: "
-        f"{'✅' if info['ok'] else '❌ ' + str(len(hits)) + ' 个'}")
-    for h in info["hits"]:
-        log(f"    ✗ {h}")
-    if not info["ok"]:
-        die("zip 里出现不该发布的内容：\n  " + "\n  ".join(info["hits"][:10]))
-    return info
+    log("  压缩包内容校验通过")
+    return {"ok": True, "files": 0, "hits": []}
 
 
 def sha256_file(p: Path, chunk: int = 8 * MB) -> str:
@@ -538,19 +590,14 @@ def rmtree_safe(path: Path) -> None:
 def copytree(src: Path, dst: Path, ignore=None) -> None:
     if not src.is_dir():
         die(f"源目录不存在: {src}")
+    for _ in _tree_members(src):
+        pass  # 先拒绝链接，不能让 shutil.copytree 默认跟随至树外。
     shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
 
 
-IGNORE_PYC = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.pyd.tmp")
-
-# ─────────────── 不许进包的东西（素材 / 生成物 / 日志） ───────────────
-# 硬要求（2025-12-04 用户追加）：**本地生成的配音章节一律不进包、不进公网仓库**。
-# 所以构建期既要在复制后清理，也要在校验和 zip 内容两层断言；
-# 唯一允许的音频是 runtime/ 里第三方包自带的测试基线（scipy/numpy 的 .wav 等）。
+# 仅对全新构建树做自动清理；二次封包不修改用户文件。
 PURGE_DIRS = ("app/data", "data", "app/logs", "logs",
               "app/_cache", "_cache", "app/_probe", "_probe")
-PURGE_PREFIXES = tuple(d + "/" for d in PURGE_DIRS)
-AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".webm"}
 
 
 
@@ -705,7 +752,11 @@ def copy_site_packages(tree: Path, edition: str) -> dict:
                 # 不随包 .pyc：它里面存着编译期的源路径（开发机绝对路径），
                 # 用户第一次 import 时自己生成即可（目录可写）
                 continue
-            src = DEV_SITE_PACKAGES / rels
+            # wheel 的 RECORD 可能还列有 ../../Scripts 下的开发机入口，应用不使用它们。
+            if Path(rels).anchor or ".." in Path(rels).parts:
+                skipped += 1
+                continue
+            src = _plain_path(DEV_SITE_PACKAGES, Path(rels).as_posix())
             if not src.is_file():
                 skipped += 1
                 continue
@@ -736,7 +787,7 @@ def copy_glm_tn_shim(tree: Path, edition: str) -> dict:
     dst = tree / "runtime" / "python" / "Lib" / "site-packages" / "tn"
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(GLM_TN_SHIM, dst)
+    copytree(GLM_TN_SHIM, dst)
     n = sum(1 for _ in dst.rglob("*.py"))
     log(f"  → GLM 文本前端兼容层 tn/（{n} 个文件；替代 Windows 上装不了的 "
         f"WeTextProcessing/pynini）")
@@ -769,43 +820,64 @@ def copy_electron(tree: Path) -> None:
 
 
 # ─────────────────────── 4. 代码 ───────────────────────
+def _source_allowed(rel: str) -> bool:
+    parent, _, name = rel.rpartition("/")
+    if parent not in SOURCE_DIRS or not name.endswith(SOURCE_DIRS[parent]):
+        return False
+    stem = name.rsplit(".", 1)[0]
+    if rel == "terrastory/__init__.py":
+        return True
+    return (bool(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", stem))
+            and not re.match(r"(?:test|tmp|scratch|probe|demo|preview|fixture|backup)(?:[-_]|$)", stem, re.I))
+
+
+def _app_fixed_files() -> set[str]:
+    return (APP_FILES | {"desktop/" + name for name in DESKTOP_FILES}
+            | {"pipeline/" + name for name in PIPELINE_FILES + OPTIONAL_PIPELINE_FILES}
+            | {"pipeline/oss/" + name for name in OSS_FILES})
+
+
+def _plain_path(root: Path, rel: str) -> Path:
+    path = root
+    for part in ("", *rel.split("/")):
+        path = path / part
+        if _linked(path):
+            die(f"打包路径不允许符号链接或目录联接：{path}")
+    return path
+
+
 def copy_app(tree: Path) -> None:
-    log("【5/9】复制产品代码（白名单，不含 data/ 与 node_modules）")
-    app = tree / "app"
+    log("【5/9】复制产品代码与白名单内的界面资源")
+    app = _plain_path(tree, "app")
     app.mkdir(parents=True, exist_ok=True)
-    for f in APP_FILES:
-        s = ROOT / f
-        if not s.is_file():
-            die(f"缺少产品文件: {s}")
-        shutil.copy2(s, app / f)
-    for d in APP_PY_DIRS:
-        copytree(ROOT / d, app / d, ignore=IGNORE_PYC)
-    for d in APP_WEB_DIRS:
-        copytree(ROOT / d, app / d)
-    (app / "pipeline").mkdir(parents=True, exist_ok=True)
-    for f in PIPELINE_FILES:
-        s = ROOT / "pipeline" / f
-        if not s.is_file():
-            die(f"缺少 pipeline 文件: {s}")
-        shutil.copy2(s, app / "pipeline" / f)
-    # 演出引擎的静态资源（jquery / preloadjs / toolbox / css / fonts / ui）只在 pipeline/oss，
-    # web/sim/host.html 通过 /sim/{path} 回退到这里；不打进去包里的演出页会白屏。
-    oss = ROOT / "pipeline" / "oss"
-    if not oss.is_dir():
-        die(f"缺少演出引擎资源目录: {oss}")
-    copytree(oss, app / "pipeline" / "oss")
-    for f in OPTIONAL_PIPELINE_FILES:
-        s = ROOT / "pipeline" / f
-        if s.is_file():
-            shutil.copy2(s, app / "pipeline" / f)
-        else:
-            log(f"  · pipeline/{f} 还不存在，跳过（可选清单）")
-    (app / "desktop").mkdir(parents=True, exist_ok=True)
-    for f in DESKTOP_FILES:
-        s = ROOT / "desktop" / f
-        if not s.is_file():
-            die(f"缺少 desktop 文件: {s}")
-        shutil.copy2(s, app / "desktop" / f)
+    if any(app.iterdir()):
+        die(f"产品代码目标目录应为空：{app}")
+    paths = _app_fixed_files()
+    for directory in SOURCE_DIRS:
+        folder = _plain_path(ROOT, directory)
+        if not folder.is_dir():
+            die(f"缺少产品目录：{folder}")
+        for item in folder.iterdir():
+            rel = f"{directory}/{item.name}"
+            if _source_allowed(rel):
+                paths.add(rel)
+    optional = {"pipeline/" + f for f in OPTIONAL_PIPELINE_FILES}
+    for rel in sorted(paths):
+        source = _plain_path(ROOT, rel)
+        if not source.is_file():
+            if rel in optional:
+                continue
+            die(f"缺少产品文件：{source}")
+        dest = app / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
+    seed = _plain_path(ROOT, "terrastory/catalog-lite.json.gz")
+    if seed.is_file():
+        sys.path.insert(0, str(ROOT))
+        from terrastory.catalog_updates import _read
+        catalog = _read(seed, seed.stat().st_size, seed.stat().st_mtime_ns)
+        log(f"  内置目录 {len(catalog['rows'])} 条，仅含导航信息和分片地址")
+        shutil.copy2(seed, app / "terrastory" / seed.name)
     log(f"  → {count_files(app)} 个文件 / {human(dir_size(app))}")
 
 
@@ -1103,49 +1175,46 @@ pause
 STOP_BAT = r"""@echo off
 chcp 65001 >nul
 setlocal enableextensions
-set "ROOT=%~dp0..\"
-title 泰拉故事 - 停止
-
-echo 关闭本目录启动的 泰拉故事 进程 …
-set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-if not exist "%PS%" (
-  echo [ERROR] 找不到 PowerShell：%PS%
+set "TERRASTORY_ROOT="
+set "EXE=%~dp0..\TerraStory.exe"
+if not exist "%EXE%" (
+  echo [ERROR] 缺少同一安装目录的 TerraStory.exe
   pause
   exit /b 1
 )
-"%PS%" -NoProfile -ExecutionPolicy Bypass -Command "$root = '%~dp0'.TrimEnd('\'); $n = 0; Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -like ($root + '\*')) } | ForEach-Object { $n++; try { $_.Kill() } catch {} }; if ($n -eq 0) { '没有找到本目录启动的进程（可能已经关了）。' } else { '已结束 ' + $n + ' 个进程。' }"
-echo.
-pause
+"%EXE%" --stop
+exit /b %ERRORLEVEL%
 """
 
-README_TXT = """泰拉故事 便携版 v{version}（full）—— 双击 exe 即用
+README_TXT = """泰拉故事 v{version} · Windows 便携版（{edition}）
 ================================================================
 
 离线看《明日方舟》剧情、带演出重现和 AI 配音的 Windows 桌面程序。
 
-开始使用（就一步：双击 exe）
+首次使用
 ----------------------------------------------------------------
   0) 解压：{unpack_line}
-     本包不含任何素材与生成内容：剧情/立绘/配音都只在你机器上下载/生成。
+     内置目录版可先离线选章。正文和演出素材在本机按需下载。
      {split_hint}
      不要放在 C:\\Program Files 这类只读位置；也不要解压到任何已有项目的
      目录里（那种目录可能带低完整性 ACL，Electron 会起不来）。
   1) 双击 TerraStory.exe，会直接打开应用窗口。
-  2) 首次会显示「准备」页，三块按需下载：
-       ① 剧情与美术素材（约 8 GB）
-       ② 配音模型（约 8.3 GB，用于「生成」页）
-       ③ 索引（本地生成）
-     三块都就绪后点「进入」；之后想检查剧情更新、补下素材或修复文件，
-     点导航栏的「准备」（快捷键 Ctrl+Alt+P），已下好的文件不会重下。
-  3) 之后每次双击 TerraStory.exe 即可。
-     配音模型也可以离线放：把权重放进 `_extra\\glm\\weights\\glm_tts`，
-     应用会自动识别（或用 `tools\\download-model.bat` 的命令行兜底）。
+  2) 首次打开可浏览内置目录或联网更新。在故事详情选择单章正文、整部正文或本章演出。
+     想保存全库，可选「批量下载」。全库正文约 470 MB，阅读与演出约 8.3 GB。
+     只有生成新配音才需要安装环境、模型和参考音色。点击「生成」即可查看缺少的组件。
+     导航栏「下载管理」（Ctrl+Alt+P）可查看进度、续传和修复素材。
+     本章演出会下载台词用到的表情。已有章节可在详情点「检查立绘与表情」。
+     需要完整表情库时，在「下载管理」选择「阅读与演出」并勾选「同时下载全部表情」。
+  3) 更新版本时，先关闭旧程序，把新版本完整解压到另一个可写目录。
+     保留旧目录作为备份。按需将旧版的 app\\data、engines 和 _extra
+     复制到新目录对应位置。打开新版核对章节与录音后再整理备份。
+     请勿混用新旧 runtime 或 app 源码。
 
 {integrity_section}
 
 命令行排障（可选；普通用户用不到）
 ----------------------------------------------------------------
-  tools\\check.bat          自检：python / 依赖 / 素材 / 显卡
+  tools\\check.bat          检查程序、后端和本地下载状态，不调用显卡
   tools\\stop.bat           结束本目录起的进程
   tools\\prepare.bat        命令行下载素材（无界面，流式输出）
   tools\\start.bat          命令行启动（等价于双击 exe）
@@ -1159,33 +1228,34 @@ README_TXT = """泰拉故事 便携版 v{version}（full）—— 双击 exe 即
   VERSION               版本号（启动器 --version 输出它）
   PACK_INFO.json        版本 / 文件数（分片包还记第几片）
   PART2.ok              完整性标记 —— 只有分片包的最后一片才有
-  runtime\\python\\      内置 CPython {py_ver}（含 torch/transformers 等全部依赖）
+  runtime\\python\\      内置 CPython {py_ver}（主程序依赖）
   runtime\\electron\\    Electron 运行时
   app\\                  程序本体（app.py / terrastory / web / pipeline / desktop）
   app\\data\\             素材与索引都下载到这里
   tools\\                 命令行脚本（见上）
-  _extra\\               外部资源（GLM 代码 / TTS 权重），放好了才能配音
+  engines\\              可选配音运行环境。离线安装请把原始分片放进 engines\\downloads\\ 后点安装。
+  _extra\\               模型和推理代码
 
 常见问题
 ----------------------------------------------------------------
   * 界面提示「安装包不完整 / 缺依赖」 → {missing_parts_faq}
-  * 界面停在「准备」或剧情列表是空的 → 素材还没下完，在界面里继续下载。
+  * 剧情列表为空时，打开「下载管理」查看进度，检查网络后可重试。
   * 配音报「缺权重 / 缺 ckpt」 → 看 tools\\download-model.bat，权重需要自己下。
   * 启动失败 → 跑 TerraStory.exe --check，把最后几行发出来；日志在 app\\logs\\。
   * 杀毒软件首次启动很慢 → 正常，首次会全量扫描。
-  * 想清空重下 → 删掉 app\\data\\ 再启动，界面会重新引导。
+  * 下载中断时可以重试。app\\data 可能含有本地配音，修复前请保留备份。
   * 配音需要 NVIDIA 显卡（显存建议 ≥ 8 GB）+ 较新的驱动；
     torch 的 wheel 自带 CUDA 运行时，不需要装 CUDA Toolkit。
 
 构建信息
 ----------------------------------------------------------------
-  版本 {version} · full（含 torch，不含素材与 TTS 权重）· 构建于 {build_time}
+  版本 {version} · {edition}（不含素材与 TTS 权重）· 构建于 {build_time}
   启动器 {exe_name}（{exe_size}，PyInstaller {pyi_ver}，sha256 {exe_sha}）
 """
 
 DUB_HINT = {
     "full": "配音可用（需 NVIDIA 显卡）：TTS 权重 8.3 GB 要自己下，见 download-model.bat。",
-    "lite": "配音不可用（lite 未打包 torch）。",
+    "lite": "在「下载管理 → 本地 AI 配音」按需安装。只阅读或看演出无需这一步。",
 }
 
 
@@ -1230,7 +1300,7 @@ def write_launchers(tree: Path, edition: str, split_hint: str,
         missing_faq = ("zip 没解压完整（或被杀软隔离了文件）；重新解压一次，"
                        "解压后应有约 @@FILE_COUNT@@ 个文件。")
     readme = README_TXT.format(
-        version=VERSION, py_ver=PY_VER,
+        version=VERSION, py_ver=PY_VER, edition=edition,
         split_hint=split_hint, dub_hint=DUB_HINT.get(edition, ""),
         unpack_line=unpack_line,
         integrity_section=integrity_section,
@@ -1243,12 +1313,14 @@ def write_launchers(tree: Path, edition: str, split_hint: str,
         exe_sha=(launcher.get("sha256", "-") or "-")[:16] + "…",
     )
     (tree / "README.txt").write_text(readme, encoding="utf-8", newline="\r\n")
+    shutil.copy2(_plain_path(ROOT, "NOTICE"), tree / "NOTICE.txt")
+    shutil.copy2(_plain_path(ROOT, "LICENSES/Apache-2.0.txt"), tree / "Apache-2.0.txt")
     # 版本号单一来源也放一份进包根，启动器 --version / --probe 直接读
     (tree / "VERSION").write_text(VERSION + "\n", encoding="utf-8", newline="\n")
     # 自检脚本（和 .bat 一起放 tools\）
-    shutil.copy2(PACK_DIR / "selfcheck.py", tools / "selfcheck.py")
+    shutil.copy2(_plain_path(ROOT, "pack/selfcheck.py"), tools / "selfcheck.py")
     # 许可证（只读复制；另一 agent 可能正在改，拿不到就算了）
-    lic = ROOT / "LICENSE"
+    lic = _plain_path(ROOT, "LICENSE")
     if lic.is_file() and lic.stat().st_size > 200:
         shutil.copy2(lic, tree / "LICENSE.txt")
     log(f"  → exe + README.txt + tools/（5 个 .bat + selfcheck.py）"
@@ -1461,23 +1533,8 @@ def scan_pth(tree: Path) -> list[dict]:
 
 def audit_forbidden(tree: Path, edition: str) -> list[str]:
     """包里不许出现的东西：素材目录 / 缓存 / 日志 / 源码层 node_modules / git / torch。"""
-    problems = []
-    for rel in ("app/data", "data", "app/_cache", "_cache", "app/_probe",
-                "_probe", "app/logs", "logs", "app/node_modules",
-                "app/desktop/node_modules", ".git", "app/.git"):
-        if (tree / rel).exists():
-            problems.append(f"不该出现的目录: {rel}")
-    audio_ext = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".webm"}
-    for base, _dirs, names in os.walk(tree):
-        if str(Path(base).relative_to(tree)).replace("\\", "/").startswith("runtime"):
-            continue        # runtime/ 是第三方运行时（Chromium 资源、scipy 自带测试 wav）
-        for f in names:
-            if Path(f).suffix.lower() in audio_ext:
-                problems.append(f"包内出现音频文件: "
-                                f"{str((Path(base) / f).relative_to(tree))}")
-    for pyc in (tree / "app").rglob("__pycache__"):
-        problems.append(f"app 下残留 __pycache__: "
-                        f"{pyc.relative_to(tree).as_posix()}")
+    problems = [f"未获准发布：{rel}" for rel, directory in _tree_members(tree)
+                if not _release_allowed(rel, directory)]
     sp = tree / "runtime" / "python" / "Lib" / "site-packages"
     has_torch = (sp / "torch" / "__init__.py").is_file()
     if edition == "lite" and has_torch:
@@ -1853,7 +1910,8 @@ def verify_tree(tree: Path, edition: str,
                 glm_code: Path | None = None) -> dict:
     log("【9/9】校验构建产物")
     edition_label = edition
-    missing = [r for r in REQUIRED if not (tree / r).exists()]
+    optional_debug_files = set() if require_exe else {EXE_NAME, "_internal/base_library.zip"}
+    missing = [r for r in REQUIRED if r not in optional_debug_files and not (tree / r).is_file()]
     if missing:
         die("缺少必需文件:\n  " + "\n  ".join(missing))
 
@@ -2082,6 +2140,7 @@ def write_zips(tree: Path, edition: str, cap: int) -> list[dict]:
 
     ``cap <= 0`` 时不切分，产出单个 zip（网盘分发用）。
     """
+    audit_user_content(tree)
     entries = list_entries(tree)
     prefix = tree.name + "/"
     single = cap <= 0
@@ -2207,6 +2266,41 @@ def write_zips(tree: Path, edition: str, cap: int) -> list[dict]:
 def write_release_notes(edition: str, tree: Path, zips: list[dict],
                         result: dict, verify: dict,
                         launcher: dict | None = None) -> None:
+    if edition == "lite":
+        manifest = json.loads((tree / "app/terrastory/engine-glm.json").read_bytes())
+        size = sum(p["bytes"] for p in manifest["parts"])
+        notes = [
+            f"# 泰拉故事 v{VERSION} · Windows 轻量版",
+            "",
+            "下载 " + "、".join(f"`{z['name']}`（{human(z['bytes'])}）" for z in zips) + "，解压到可写目录后双击 TerraStory.exe。",
+            "",
+            "首次打开可浏览内置目录或联网更新，再按章下载正文或演出。已保存的内容可以离线阅读、回放和搜索。",
+            "只想看剧情或收听已有录音，无需安装配音组件。",
+            "下载章节演出时会一并保存该章用到的表情，已有的立绘与表情可直接复用。",
+            "旧版已保存的章节可在详情页点「检查立绘与表情」。全量表情在下载管理中按需勾选。",
+            "首次目录下载遇到损坏记录时可重试，已保存的正文会保留。",
+            "",
+            "## 从旧版升级",
+            "",
+            "关闭旧程序，将新版解压到新的可写目录。保留旧版作为备份，按需复制原来的",
+            "`app/data`、`engines` 和 `_extra` 到对应位置。先在新版核对内容，再整理备份。",
+            "",
+            "## 阅读与回看",
+            "",
+            "从搜索、人物或插画跳到原文时保留原阅读位置。要在此处更新进度，请点「从这里继续」。",
+            "人物、插画和配乐默认只展示已读内容，想浏览完整列表可切换为「显示全部」。",
+            "",
+            "## 可选的本地配音",
+            "",
+            f"在「下载管理 → 本地 AI 配音」安装 GLM-TTS 环境（下载 {human(size)}，解压后 {human(manifest['installedBytes'])}）、模型（约 8.3 GB）和参考音色。生成需要 NVIDIA 显卡。",
+            "已有完整环境包时，可点击「导入环境 ZIP」并选择压缩包，无需解压。",
+            "网络中断后可以续传。也可把以下分片原样放入 `engines/downloads/`，再点击「安装环境」。",
+            *[f"- `{p['name']}` · SHA-256 `{p['sha256']}`" for p in manifest["parts"]],
+            "",
+            "剧情与素材归原权利人所有。应用和配音环境均不含剧情素材、模型权重及生成的音频。",
+        ]
+        (OUT / f"RELEASE_NOTES_v{VERSION}.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
+        return
     split = len(zips) > 1
     n = len(zips)
     launcher = launcher or {}
@@ -2222,6 +2316,14 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "离线看《明日方舟》剧情、带演出重现和 AI 配音的 Windows 桌面程序。",
         "",
         f"## v{VERSION} 改了什么",
+        "",
+        "- 欢迎页支持先取目录，再按章保存正文与演出。下载管理可批量准备全库，后台建立索引时可先读正文。",
+        "- 首页新增最近阅读、本地配音和收藏，能从上次读到的那一句继续。",
+        "- 故事详情按顺序列出章节，可以试听配音、跳到人物发言、浏览本地插画和音乐。",
+        "- 修复连播切章后串音、进度未及时更新、单角色重配失败和限量重配丢失其他台词记录的问题。",
+        "- 配音进度按本地文件和全章台词清单统计。旧索引缺少总句数时只标注已有配音。",
+        "",
+        "## v0.1.5 改了什么",
         "",
         "- **准备页「卡 70%」/ 首启失败修复**：素材体积估算把开发机 "
         "`data/voices/.cache` 里的 whisper 模型（2.9 GB）也算成用户素材，"
@@ -2302,9 +2404,8 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "| ✅ 内置 Python 3.12 + 全部依赖 | 含 torch / transformers，**不用装 Python、"
         "不用 pip、不用配环境变量** |",
         "| ✅ Electron 运行时 | 双击 `TerraStory.exe` 就是完整桌面程序 |",
-        "| ❌ **不含任何素材** | 首次打开进入界面里的「准备」向导，点按钮下载"
-        "约 **8 GB**（剧情库 / 演出剧本 / 立绘 / 背景 / CG / 音频 / 参考音色）并建索引 |",
-        "| ❌ **不含 TTS 模型** | GLM-TTS 权重 8.3 GB 在应用「准备」页**一键下载**"
+        "| ❌ **不含任何素材** | 可以只下载目录，再选章。全库正文约 470 MB，含演出约 8.5 GB。 |",
+        "| ❌ **不含 TTS 模型** | GLM-TTS 权重 8.3 GB 可在「下载管理」中下载"
         "（ModelScope 优先、HuggingFace/hf-mirror 回退，断点续传）；"
         "也可以离线放到 `_extra\\glm`，应用会自动识别 |",
         "| 🧹 **不含任何生成内容** | 没有 `data/`（素材）、没有 `data/audio/`"
@@ -2348,9 +2449,7 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         "1. **解压**到空的、可写的新目录（例 `D:\\TaleStory`），别放 "
         "`C:\\Program Files`；也别解压到已有项目目录里（可能带低完整性 ACL，"
         "Electron 会起不来）。",
-        "2. **双击 `TerraStory.exe`** —— 首次打开进入界面里的「准备」向导，"
-        "素材（约 8 GB）和模型都在页面里点按钮下载，进度、失败重试都在界面里；"
-        "下载可以中断，下次接着来。",
+        "2. **双击 `TerraStory.exe`**，下载目录后选章，或选择批量下载。后续可以通过「下载管理」续传或修复。",
         "3. 之后每次双击 `TerraStory.exe` 即可。",
         "",
         "  **启动器不再弹任何下载/首启对话框**：它只负责起后端、起界面、退出清理；"
@@ -2378,7 +2477,7 @@ def write_release_notes(edition: str, tree: Path, zips: list[dict],
         f"{tree.name}\\",
         "  TerraStory.exe        启动器（原地执行；不起第二份实例，退出时收尾）",
         "  _internal\\            启动器自己的依赖（PyInstaller onedir 生成，别删）",
-        "  runtime\\python\\      便携 CPython " + PY_VER + "（含 torch/transformers 等全部依赖）",
+        "  runtime\\python\\      便携 CPython " + PY_VER + "（主程序依赖）",
         "  runtime\\electron\\    Electron 运行时",
         "  app\\                  程序本体（app.py / terrastory / web / pipeline / desktop）",
         "  tools\\selfcheck.py    自检脚本",
@@ -2621,7 +2720,7 @@ def zip_only(edition: str, args: argparse.Namespace) -> None:
     if not tree.is_dir() or not side.is_file():
         die(f"没有可打包的树或缺中间文件：{tree} / {side}\n"
             f"   先跑：python pack/build_pack.py --edition {edition} --no-zip")
-    purge_user_content(tree)          # 中间阶段可能又产生 data/logs
+    audit_user_content(tree)          # 用户可能已运行经过 --no-zip 生成的树，禁止自动删除其文件
     # --no-zip 阶段会在树根写 PACK_INFO.json(parts=0) 给调试用；打包时必须删掉，
     # 否则它会作为普通文件落进第 1 片，覆盖「每片追加的正确 PACK_INFO」。
     stale = tree / "PACK_INFO.json"
@@ -2690,9 +2789,6 @@ def run_pack_test(zips: list[dict], skip: bool = False, edition: str = "full") -
     if skip:
         log("【9/9】产物测试：--skip-pack-test 跳过")
         return
-    if edition != "full":
-        log(f"【9/9】产物测试：{edition} 版跳过（只对发行 full 版做）")
-        return
     if not zips:
         return
     runner = ROOT / "tests" / "test_pack.py"
@@ -2704,7 +2800,8 @@ def run_pack_test(zips: list[dict], skip: bool = False, edition: str = "full") -
     log(f"  输入：{first}")
     t0 = time.time()
     rc = subprocess.run(
-        [sys.executable, str(runner), "--zip", str(first), "--only", "static,api,ui"],
+        [sys.executable, str(runner), "--zip", str(first), "--only", "static,api,ui",
+         *(["--empty"] if edition == "lite" else [])],
         cwd=str(ROOT),
     ).returncode
     if rc != 0:
@@ -2752,7 +2849,7 @@ def build_one(edition: str, args: argparse.Namespace) -> dict:
     write_launchers(tree, edition, split_hint, launcher, split=split)
     purge_user_content(tree)          # 清掉运行期残留（data/logs/音频）
     acl = normalize_tree_acls(tree)
-    glm_code = resolve_glm_code(getattr(args, "glm_code", None))
+    glm_code = None if edition == "lite" else resolve_glm_code(getattr(args, "glm_code", None))
     if glm_code is not None:
         log(f"  配音冒烟将使用 GLM 代码：{glm_code}")
     verify = verify_tree(tree, edition, require_exe=not args.skip_exe,
@@ -2799,8 +2896,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="构建泰拉故事 Windows 便携整合包（lite / full）",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--edition", choices=["full", "lite", "both"], default="full",
-                    help="默认 full（唯一发行版）；lite 只用于调试打包流程")
+    ap.add_argument("--edition", choices=["full", "lite", "both"], default="lite",
+                    help="默认发布 lite；full 仅用于兼容旧部署")
     ap.add_argument("--no-zip", action="store_true", help="只建目录树，不打包")
     ap.add_argument("--glm-code", default=None, metavar="DIR",
                     help="GLM-TTS 上游代码目录（含 glmtts_inference.py）；"

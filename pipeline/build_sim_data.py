@@ -171,8 +171,10 @@ def build_back_map(assets: dict) -> dict[str, str]:
         rel = meta.get("path") or key
         stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
         url = "/assets/" + rel
-        out[stem] = url
-        out["bg_" + stem] = url      # 引擎 isLocal 分支会给背景加 bg_ 前缀
+        # gridbg 会把键转成小写。保留真实文件名，兼容已有的混合大小写素材。
+        for alias in (stem, stem.lower()):
+            out[alias] = url
+            out["bg_" + alias] = url
         n += 1
     print(f"  datas_back: PRTS {prts} 条 + 本地 {n} 条 → 共 {len(out)} 键", flush=True)
     return out
@@ -205,12 +207,14 @@ def build_link() -> str:
 
 
 def build_audio() -> str:
-    """直接沿用 PRTS 的 Data_Audio（含 sound_beta_2 占位，能被 assetUrl 替换）。"""
-    if not PRTS_AUDIO.is_file():
+    """优先读本地剧本的音频变量，兼容仅有旧 Data_Audio 的工作区。"""
+    variables = ROOT / "data" / "story" / "story_variables.json"
+    source = variables if variables.is_file() else PRTS_AUDIO
+    if not source.is_file():
         print("  datas_audio: 缺文件，留空", flush=True)
         return ""
-    txt = PRTS_AUDIO.read_text(encoding="utf-8", errors="replace").strip()
-    print(f"  datas_audio: {len(txt)} 字符（沿用 PRTS）", flush=True)
+    txt = source.read_text(encoding="utf-8-sig").strip()
+    print(f"  datas_audio: {len(txt)} 字符（{source.name}）", flush=True)
     return txt
 
 
@@ -230,13 +234,17 @@ def main() -> None:
         "link": build_link(),
         "char": build_char_map(assets),
         "back": build_back_map(assets),
-        "audio": build_audio(),
+        "audio": build_audio() or "{}",
+        # 部分旧素材库有额外的 UI 按键音。按章下载不依赖这个可选文件。
+        "hasButtonSound": (ASSETS / "music/general/g_ui/g_ui_btn_n.mp3").is_file(),
     }
     # 首启时 data/sim 还不存在（包内不带 data/），write_text 不会自动建目录。
     # 不建就会 FileNotFoundError，整个 bootstrap 停在这最后一步 —— 用户看到的是
     # 「进度 70% 卡住 + Errno 2」，其实素材都下完了。
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary = args.out.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(args.out)
     print(f"→ {args.out} ({args.out.stat().st_size} 字节)")
 
 

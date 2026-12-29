@@ -485,7 +485,7 @@ function txt_analyze(txt)
 				cutin_paras.imgY = temp.iys;
 				data_cutin[temp.id] = cutin_paras;
 				if(!chars[temp.n]) fun_msg(-1,false,"<CharacterCutin>Data ["+temp.n+"] not exist,please check the data list.");
-				temp.o2.css({"backgroundSize":infos[0]+"px "+infos[1]+"px","backgroundImage":"url('"+chars[temp.n]+"')","backgroundPosition":temp.ixs+"px "+temp.iys+"px"});
+				window.TerraStoryFaces.cutin(temp.o2[0], chars[temp.n], infos[0], infos[1], temp.ixs, temp.iys);
 				temp.o2.css({"left":temp.ls,"top":temp.ts});
 				if(cutin_paras.style == 0) temp.o2.hide().css({"width":temp.w,"height":temp.h}).fadeIn(temp.t);
 				else if(cutin_paras.style > 0 && cutin_paras.style <= 3) temp.o2.css({"width":0,"height":temp.h}).animate({"width":temp.w,"left":temp.le,"backgroundPositionX":temp.ixe},temp.t,"linear");
@@ -738,7 +738,7 @@ function txt_analyze(txt)
 								}
 							}
 							pb.style = "height: " + (arr.length * 22) + "px";
-							fun_audio_create(data.audio["btn_click"],{remove:true});
+							if (data.audio["btn_click"]) fun_audio_create(data.audio["btn_click"],{remove:true});
 							fun_setting("cmd_resume");
 							if(system.stats.auto && !timer.isTimer("auto")) timer.create("auto",()=>timer_auto(),400,true);
 							txt_next();
@@ -1793,7 +1793,7 @@ function txt_analyze_test(txt)
 				cutin_paras.imgY = temp.iys;
 				data_cutin[temp.id] = cutin_paras;
 				if(!chars[temp.n]) fun_msg(-1,false,"<CharacterCutin>Data ["+temp.n+"] not exist,please check the data list.");
-				temp.o2.css({"backgroundSize":infos[0]+"px "+infos[1]+"px","backgroundImage":"url('"+chars[temp.n]+"')","backgroundPosition":temp.ixs+"px "+temp.iys+"px"});
+				window.TerraStoryFaces.cutin(temp.o2[0], chars[temp.n], infos[0], infos[1], temp.ixs, temp.iys);
 				temp.o2.css({"left":temp.ls,"top":temp.ts});
 				if(cutin_paras.style == 0) temp.o2.hide().css({"width":temp.w,"height":temp.h}).fadeIn(temp.t);
 				else if(cutin_paras.style > 0 && cutin_paras.style <= 3) temp.o2.css({"width":0,"height":temp.h}).animate({"width":temp.w,"left":temp.le,"backgroundPositionX":temp.ixe},temp.t,"linear");
@@ -2052,7 +2052,7 @@ function txt_analyze_test(txt)
 								}
 							}
 							pb.style = "height: " + (arr.length * 22) + "px";
-							fun_audio_create(data.audio["btn_click"],{remove:true});
+							if (data.audio["btn_click"]) fun_audio_create(data.audio["btn_click"],{remove:true});
 							fun_setting("cmd_resume");
 							if(system.stats.auto && !timer.isTimer("auto")) timer.create("auto",()=>timer_auto(),400,true);
 							txt_next();
@@ -3516,7 +3516,7 @@ function fun_sys_preload(){
 								support.log(LogType.error, false, `<${m1}>Linked key [${key}] not exist.`);
 								continue;
 							}
-							assets.add(chars[key]);
+							assets.add(chars[key].split('#ts-face=')[0]);
 						}
 					}
 					break;

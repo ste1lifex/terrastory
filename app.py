@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import tempfile
 import json
 import re
 import shutil
@@ -16,13 +18,14 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request
+from starlette.requests import ClientDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from terrastory import config, library, search
-from terrastory import setup as setup_mod
+from terrastory import config, library, search, engines, runtime_install, portrait_assets
+from terrastory import setup as setup_mod, catalog_updates
 
 
 @asynccontextmanager
@@ -33,6 +36,10 @@ async def lifespan(_app):  # noqa: ANN001
     回 building 状态，/api/search/status 报进度。桌面端由 main.js 拉起本
     进程，用户不需要跑任何命令。
     """
+    # 空库首启不抢跑建索引，防止在下载正文前留下空的拼音索引。
+    if not library.has_catalog() or not next(config.SCENE.glob("*.json"), None):
+        yield
+        return
     try:
         info = search.ensure_ready_async(reason="应用启动自检")
         print(f"[search] 启动自检：{info}", flush=True)
@@ -47,7 +54,10 @@ async def lifespan(_app):  # noqa: ANN001
     yield
 
 
-app = FastAPI(title="泰拉故事", version="0.1", lifespan=lifespan)
+_version_file = config.ROOT / "VERSION"
+if not _version_file.is_file():  # 便携包中 app/ 与 VERSION 同级
+    _version_file = config.ROOT.parent / "VERSION"
+app = FastAPI(title="泰拉故事", version=_version_file.read_text(encoding="utf-8").strip(), lifespan=lifespan)
 
 # 桌面端用 file:// 加载 web/ 页面，页面里的 fetch 是跨源请求（Origin: null），
 # 必须放开 CORS；进程只监听 127.0.0.1，不对外暴露。
@@ -76,10 +86,7 @@ def _run_job(
 ) -> None:
     j = JOBS[job_id]
     cmd = [
-        str(config.PY_GLM),
-        "-u",
-        "-m",
-        "terrastory.gen_chapter",
+        *engines.ACTIVE.command(),
         "--scene-id",
         scene_id,
         "--lang",
@@ -102,7 +109,8 @@ def _run_job(
         )
         cmd += ["--cast-file", str(cast_file)]
     env = {
-        "PATH": str(config.PY_GLM.parent),
+        "PATH": str(Path(cmd[0]).parent),
+        **engines.ACTIVE.model.worker_env(),
         "SYSTEMROOT": "C:/WINDOWS",
         "HF_MODULES_CACHE": str(config.ROOT / "_cache" / "hf_modules"),
         "HF_HOME": str(config.ROOT / "_cache" / "hf"),
@@ -192,6 +200,10 @@ async def start_dub(
     """
     if not (config.SCENE / f"{scene_id}.json").is_file():
         raise HTTPException(404, "章节未镜像")
+    missing = setup_mod.missing_dub()
+    if missing or setup_mod.updating_dub():
+        reason = "请先在下载管理中准备" + "、".join(missing) if missing else "配音组件正在更新"
+        raise HTTPException(409, reason)
     body = payload if isinstance(payload, dict) else {}
     cast_map = _pick_cast(body)
     if "limit" in body and not limit:
@@ -211,7 +223,7 @@ async def start_dub(
         only_speakers = [str(x).strip() for x in raw_only if str(x).strip()]
     if only_speakers:
         do_force = False          # 只重配指定角色，其余原样保留
-    if force is None:
+    elif force is None:
         # 已经配过音还点「重新生成」= 想整章重做（比如 TN 改了），要带 --force，
         # 否则 gen_chapter 会因为文件已存在而全部跳过。
         do_force = (config.AUDIO / scene_id / "index.json").is_file() and not limit
@@ -322,18 +334,49 @@ def cancel_job(job_id: str):
 def api_setup_status(light: bool = False):
     """{ready, items[], disk{free,total}, required[], running}.
 
-    items: assets（剧情与美术素材，约 8 GB）/ indexes（搜索与拼音索引）/
-    model（GLM-TTS 配音模型，约 8.3 GB；没有它「生成」页无法配音）。
-    ready 要求三块都就绪；coreRequired 是阅读 / 演出的最低要求（assets + indexes）。
+    阅读及演出不依赖配音环境。dubReady 单独表示可以生成配音。
     ``light=1`` 只判 ready 不量体积，Electron 启动时用它快速决定加载哪一页。
     """
     return setup_mod.status(light=light)
 
 
+@app.post("/api/setup/catalog-seed")
+def api_catalog_seed(request: Request):
+    if request.headers.get("origin") not in (None, "null", str(request.base_url).rstrip("/")):
+        raise HTTPException(403, "请在本机打开剧情目录")
+    try:
+        return {"catalog": setup_mod.open_snapshot()}
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@app.get("/api/setup/catalog-check")
+def api_catalog_check():
+    return catalog_updates.check()
+
+
+_portrait_check_lock = threading.Lock()
+
+
+@app.get("/api/setup/portraits")
+def api_setup_portraits(request: Request, sceneId: str = ""):
+    """只在用户明确点检查时核对立绘和表情。全库扫描不进入启动和轮询路径。"""
+    if request.headers.get("origin") not in (None, "null", str(request.base_url).rstrip("/")):
+        raise HTTPException(403, "请在本机应用中检查素材")
+    if not _portrait_check_lock.acquire(blocking=False):
+        raise HTTPException(409, "正在核对立绘，请稍后重试")
+    try:
+        return setup_mod.portrait_coverage(sceneId)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    finally:
+        _portrait_check_lock.release()
+
+
 @app.post("/api/setup/start")
-def api_setup_start(what: str = "all", force: bool = False,
+async def api_setup_start(request: Request, what: str = "core", force: bool = False,
                     payload: dict | None = Body(default=None)):
-    """起后台任务：what = assets | model | indexes | all（可放 body 或 query）。
+    """批量任务可选 reading/core/all。catalog 只取目录，chapter/book/stage 按 sceneId 选章。
 
     ``force=true``：素材步骤重新检查（剧情更新 / 素材缺失或损坏时用）；
     fetch_* 本身幂等，已下好的文件不会重下，只补新增 / 缺失 / 损坏的。
@@ -344,10 +387,81 @@ def api_setup_start(what: str = "all", force: bool = False,
             what = str(payload["what"])
         if "force" in payload:
             force = bool(payload.get("force"))
+    if what.strip().lower() in (*setup_mod.DUB_KEYS, "dub", "all"):
+        _require_local_idle(request)
     try:
-        return setup_mod.start(what, force=force)
+        target = payload.get("sceneId", "") if isinstance(payload, dict) else ""
+        expressions = isinstance(payload, dict) and payload.get("withExpressions") is True
+        return setup_mod.start(what, force=force, scene_id=target, with_expressions=expressions)
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
+
+
+def _require_local_idle(request: Request):
+    origin = request.headers.get("origin")
+    if origin not in (None, "null", str(request.base_url).rstrip("/")):
+        raise HTTPException(403, "只能在本机应用管理配音组件")
+    if any(j["status"] in ("queued", "running") for j in JOBS.values()):
+        raise HTTPException(409, "请先等待配音任务结束")
+
+
+_import_lock = asyncio.Lock()
+
+
+@app.post("/api/setup/import-runtime")
+async def import_runtime(request: Request):
+    """只接收用户选中的 ZIP 字节，不接受客户端指定的文件路径或下载地址。"""
+    _require_local_idle(request)
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "仅可从本机导入环境")
+    total, raw = runtime_install.sizes(engines.ACTIVE.manifest())
+    if not total or request.headers.get("content-length") != str(total):
+        raise HTTPException(400, "文件大小不符，请选择完整的配音环境 ZIP")
+    if _import_lock.locked() or setup_mod.updating_dub():
+        raise HTTPException(409, "请等待当前配音组件任务结束")
+    async with _import_lock:
+        root = config.ENGINE_ROOT
+        root.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(root).free < total + raw + 128 * runtime_install.BLOCK:
+            raise HTTPException(409, "导入和解压环境需要约 8 GB 可用空间")
+        # 在程序目录临时保存，断开、取消或任务结束即关闭并释放，不改动用户选中的文件。
+        archive = tempfile.TemporaryFile(dir=root)
+        try:
+            received = 0
+            async for block in request.stream():
+                received += len(block)
+                if received > total:
+                    raise HTTPException(400, "环境包超过预期大小")
+                if block:
+                    await asyncio.to_thread(archive.write, block)
+            if received != total:
+                raise HTTPException(400, "文件不完整，请重新选择")
+            _require_local_idle(request)
+            result = setup_mod.start("runtime", archive=archive)
+            if result["reused"]:
+                raise HTTPException(409, "已有下载任务，请等它结束后重新导入")
+            archive = None  # 后台安装线程接管临时文件
+            return result
+        except ClientDisconnect as exc:
+            raise HTTPException(400, "环境包传输中断，未开始安装") from exc
+        except OSError as exc:
+            raise HTTPException(409, "读取环境包失败，请检查剩余空间和目录权限") from exc
+        finally:
+            if archive is not None:
+                archive.close()
+
+
+@app.post("/api/setup/remove-runtime")
+async def remove_runtime(request: Request, payload: dict = Body(...)):
+    _require_local_idle(request)
+    if payload.get("confirm") != engines.ACTIVE.key or setup_mod.updating_dub():
+        raise HTTPException(409, "请确认组件并等待安装任务结束")
+    try:
+        runtime_install.uninstall(engines.ACTIVE)
+    except (OSError, runtime_install.InstallError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    setup_mod.invalidate_status()
+    return {"removed": engines.ACTIVE.key}
 
 
 @app.get("/api/setup/job/{job_id}")
@@ -382,6 +496,8 @@ def api_boot():
     浏览器打开 web/ 时，web/app.js 会先探测 /api/boot。缺了它就会退化到
     /api/catalog + /api/health —— 那条路径拿不到 hasMedia，演出页列表是空的。
     """
+    if not library.has_catalog():
+        return {"mode": "uvicorn", "needsSetup": True, "catalog": [], "stats": {}, "progress": {"scenes": {}}}
     cat = library.catalog()
     entries: list[dict] = []
     for c in cat["categories"]:
@@ -392,8 +508,11 @@ def api_boot():
                         "id": ch["id"],
                         "title": ch["title"],
                         "chapter": g["title"],
+                        "chapterEn": g["titles"].get("en"),
                         "category": c["title"],
                         "groupId": g["id"],
+                        "publishedAt": g.get("publishedAt", 0),
+                        "catalogOrder": ch.get("catalogOrder", 0),
                         "tag": ch.get("tag") or "",
                         "seq": ch.get("seq") or 0,
                         "total": ch.get("total") or 1,
@@ -401,15 +520,17 @@ def api_boot():
                         "hasMedia": bool(ch.get("hasMedia")),
                         "hasScene": bool(ch.get("hasScene")),
                         "hasAudio": bool(ch.get("hasAudio")),
+                        "audioStatus": ch.get("audioStatus"),
                     }
                 )
     st = search.search_status()
     return {
         "mode": "uvicorn",
-        # 纯 uvicorn 没有 /data、/asset 静态路由，演出宿主页拿不到剧本/立绘：
-        # 目录里照实给 hasMedia，但能力位保持 false（前端据此提示用桌面版）。
+        "textOnly": not (config.VOICES / "_npc.wav").is_file(),
+        "canDownload": True,
+        # 首页和故事详情只读媒体记录。经典播放器还需要立绘定位表等接口。
         "media": False,
-        "assets": False,
+        "assets": (config.DATA / "assets").is_dir(),
         "sfx": False,
         "stats": {
             "chapters": cat.get("chapter_count") or len(entries),
@@ -440,19 +561,24 @@ def api_voices():
     return {"voices": refs, "count": len(refs)}
 
 
+@app.get("/api/media/{scene_id}")
+def api_media(scene_id: str):
+    """目录和活动页只读演出记录，不计算配音计划。"""
+    if not library.entry(scene_id):
+        raise HTTPException(404, "未知章节")
+    data = library.media(scene_id)
+    return {"ok": True, "available": bool(data), "lines": (data or {}).get("graph", {}).get("lines", [])}
+
+
 @app.get("/api/scene/{scene_id}")
-def api_scene(scene_id: str, lang: str = "zh"):
+def api_scene(scene_id: str, lang: str = "zh", preview: bool = False):
     try:
         sc = library.scene(scene_id)
     except FileNotFoundError:
         raise HTTPException(404, "章节未镜像") from None
     e = library.entry(scene_id) or {}
-    cast = library.build_cast(scene_id, lang)
-    audio_dir = config.AUDIO / scene_id
-    idx_p = audio_dir / "index.json"
-    audio = None
-    if idx_p.is_file():
-        audio = json.loads(idx_p.read_text(encoding="utf-8"))
+    cast = None if preview else library.build_cast(scene_id, lang)
+    audio = library.read_audio(config.AUDIO / scene_id)
     return {
         "id": scene_id,
         "entry": e,
@@ -462,12 +588,13 @@ def api_scene(scene_id: str, lang: str = "zh"):
         "tag": e.get("tag"),
         "seq": e.get("sequencePosition"),
         "total": e.get("sequenceTotal"),
-        "langs": e.get("availableLanguages") or ["zh"],
+        "sourceProvider": sc.get("sourceProvider"),
+        "langs": ["zh"] if sc.get("sourceProvider") == "gamedata" else e.get("availableLanguages") or ["zh"],
         "lines": library.playback_lines(scene_id),
-        "hasMedia": library.media(scene_id) is not None,
+        "hasMedia": not scene_id.startswith("is_") and library.media(scene_id) is not None,
         "cast": cast,
         "audio": audio,
-        "hasAudio": audio is not None,
+        "hasAudio": bool(audio and audio["items"]),
     }
 
 
@@ -494,18 +621,18 @@ def api_audio(scene_id: str, fname: str):
     base = (config.AUDIO / scene_id).resolve()
     if not str(p).startswith(str(base)) or not p.is_file():
         raise HTTPException(404, "没有这个音频")
-    media_type = "application/json" if fname == "index.json" else "audio/wav"
-    return FileResponse(p, media_type=media_type)
+    if fname == "index.json":
+        index = library.read_audio(base)
+        if index is None:
+            raise HTTPException(404, "配音索引不可用")
+        return JSONResponse(index, headers={"Cache-Control": "no-store"})
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-cache"})
 
 
 # ---------------------------------------------------------------- 配音配置 / 搜索
 def _audio_summary(scene_id: str) -> dict | None:
-    p = config.AUDIO / scene_id / "index.json"
-    if not p.is_file():
-        return None
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    d = library.read_audio(config.AUDIO / scene_id)
+    if not d:
         return None
     items = d.get("items") or []
     dist: dict[str, int] = {}
@@ -515,6 +642,7 @@ def _audio_summary(scene_id: str) -> dict | None:
     return {
         "generatedAt": d.get("generatedAt"),
         "count": len(items),
+        "expectedTotal": d.get("expectedTotal"),
         "totalDur": d.get("totalDur"),
         "lang": d.get("lang"),
         "engine": d.get("engine"),
@@ -540,20 +668,21 @@ def api_cast(scene_id: str, payload: dict | None = Body(default=None)):
         cast = library.apply_cast_override(library.build_cast(scene_id, lang), mapping)
     except FileNotFoundError:
         raise HTTPException(404, "章节未镜像") from None
+    audio = _audio_summary(scene_id)
     return {
         "ok": True,
         **applied,
         "defaultVoices": {r["speaker"]: r["voice"] for r in base["speakers"]},
         "voiceOptions": library.voice_catalog(),
-        "audio": _audio_summary(scene_id),
-        "hasAudio": (config.AUDIO / scene_id / "index.json").is_file(),
+        "audio": audio,
+        "hasAudio": bool(audio and audio["count"]),
         "items": cast["items"],
     }
 
 
 def _search_building(state: dict | None = None) -> JSONResponse:
     """索引正在建（或刚触发建）：200 + building 状态，绝不 4xx/5xx 甩给前端。"""
-    st = search.search_status()
+    st = setup_mod.index_progress() or search.search_status()
     return JSONResponse(
         status_code=200,
         content={
@@ -594,6 +723,8 @@ def api_search(
     ``pinyin=1`` 强制附带拼音建议（默认只在字面命中 <5 时自动跑），
     ``pinyin=0`` 关闭建议。
     """
+    if setup_mod.index_progress():
+        return _search_building()
     try:
         s = search.get_searcher()
     except search.IndexBuilding as e:
@@ -622,19 +753,27 @@ def api_search(
 @app.get("/api/search/status")
 def api_search_status():
     """{ready, building, progress, percent, docs, chapters, builtAt, ...}"""
-    return search.search_status()
+    progress = setup_mod.index_progress()
+    if progress:
+        return progress
+    state = search.search_status()
+    if not state["ready"] and not state["building"] and not state.get("error") and next(config.SCENE.glob("*.json"), None):
+        search.ensure_ready_async(reason="更新已下载章节的搜索索引")
+        search.ensure_pinyin_ready_async(force=True)
+        state = search.search_status()
+    return state
 
 
 @app.post("/api/search/rebuild")
 def api_search_rebuild():
     """手动重建索引（界面上「重试构建」用；正常不需要）。"""
-    return search.ensure_ready_async(force=True, reason="界面请求重建")
+    return setup_mod.index_progress() or search.ensure_ready_async(force=True, reason="界面请求重建")
 
 
 @app.get("/api/health")
 def health():
     n_scene = len(list(config.SCENE.glob("*.json")))
-    n_media = len(list(config.MEDIA.glob("*.json")))
+    n_media = len(library.playable_media_ids())
     st = search.search_status()
     return {
         "ok": True,
@@ -642,9 +781,9 @@ def health():
         "media": n_media,
         "voices": len(list(config.VOICES.glob("*.wav"))),
         "thumbs": len(list(THUMBS.glob("*.webp"))) if THUMBS.is_dir() else 0,
-        "audioChapters": len([d for d in config.AUDIO.glob("*") if (d / "index.json").is_file()]),
-        "glm": str(config.PY_GLM),
-        "glmExists": config.PY_GLM.is_file(),
+        "audioChapters": len(library.audio_snapshot()),
+        "glm": str(engines.ACTIVE.python() or ""),
+        "glmExists": engines.ACTIVE.python() is not None,
         "searchIndex": search.INDEX_PATH.is_file(),
         "pinyinIndex": search.PINYIN_PATH.is_file(),
         "search": {
@@ -872,6 +1011,7 @@ def api_portrait(scene_id: str, speaker: str):
     return _portrait(scene_id, speaker)
 
 
+
 # ---------------------------------------------------------------- 演出页静态资源
 # 浏览器模式（uvicorn + 直接打开 web/）下，web/sim/host.html 里的资源根是
 #   assetBase: '/asset/assets/'   dataBase: '/data/'
@@ -909,16 +1049,38 @@ def sim_static_asset(asset_path: str):
     raise HTTPException(404, "没有这个演出资源")
 
 
-# 演出宿主页只读的几块素材（顺序要在最后的 "/" 通配挂载之前）
-for _sub, _name in (("assets", "asset"),):
-    _dir = config.DATA / _sub
-    if _dir.is_dir():
-        app.mount(f"/asset/{_sub}", StaticFiles(directory=str(_dir)), name=_name)
-for _sub, _name in (("sim", "data-sim"), ("story", "data-story"),
+@app.get("/asset/assets/characters/{group}/{name}")
+@app.get("/asset/assets/avg/characters/{group}/{name}")
+def sim_portrait(group: str, name: str, request: Request):
+    """只复用本机的立绘文件，不公开其他缓存目录。"""
+    rel = f"characters/{group}/{name}"
+    if portrait_assets.valid_path(rel):
+        path = portrait_assets.find_portrait(rel)
+        if path:
+            if not path.is_relative_to(config.DATA / "assets"):
+                if not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+                    raise HTTPException(status_code=403, detail="仅本机可用")
+            return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-cache"})
+    else:
+        # 保留旧版目录中的非标准文件名，不能借此探测本地私有目录。
+        path = _safe_file(config.DATA / "assets" / "characters", f"{group}/{name}")
+        if path:
+            return FileResponse(path)
+    raise HTTPException(404, "本机还没有这张立绘或表情")
+
+
+# 首次下载是在后端启动后完成的。提前注册白名单目录，缺文件时由 StaticFiles 返回 404。
+class _LibraryFiles(StaticFiles):
+    async def check_config(self):
+        if Path(self.directory).is_dir():
+            await super().check_config()
+
+
+for _sub, _name in (("assets", "asset"), ("sim", "data-sim"), ("story", "data-story"),
                     ("library/scene", "data-scene")):
-    _dir = config.DATA / _sub
-    if _dir.is_dir():
-        app.mount(f"/data/{_sub}", StaticFiles(directory=str(_dir)), name=_name)
+    _prefix = "asset" if _sub == "assets" else "data"
+    app.mount(f"/{_prefix}/{_sub}", _LibraryFiles(directory=config.DATA / _sub, check_dir=False),
+              name=_name)
 
 
 # ---------------------------------------------------------------- 静态前端

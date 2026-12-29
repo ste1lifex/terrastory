@@ -368,10 +368,10 @@ def pinyin_index_info() -> dict:
     }
 
 
-def ensure_pinyin_ready_async() -> dict:
+def ensure_pinyin_ready_async(force: bool = False) -> dict:
     """拼音索引缺失时在后台构建一次（data/ 是生成物，新环境不该手跑命令）。"""
     global _PINYIN_THREAD
-    if PINYIN_PATH.is_file():
+    if PINYIN_PATH.is_file() and not force:
         return {"started": False, "ready": True}
     with _PINYIN_LOCK:
         if _PINYIN_THREAD is not None and _PINYIN_THREAD.is_alive():
@@ -564,7 +564,7 @@ def build_index(lang: str = "zh", progress=print, on_progress=None) -> dict:
                 c.get("title") or "",
                 ch.get("tag") or "",
                 ch.get("langs") or ["zh"],
-                bool((config.AUDIO / sid / "index.json").is_file()),
+                bool(ch.get("hasAudio")),
             ]
         )
         title_text = " ".join(
@@ -747,11 +747,13 @@ class Searcher:
                 "stats": self.stats,
             }
 
+        audio = library.audio_snapshot()
+
         def ok_chapter(ci: int) -> bool:
             c = meta[ci]
             if cats and c[3] not in cats:
                 return False
-            if dubbed is True and not c[6]:
+            if dubbed is True and c[0] not in audio:
                 return False
             if lang and lang not in (c[5] or []):
                 return False
@@ -787,7 +789,7 @@ class Searcher:
                         "chapter": c[2],
                         "category": c[3],
                         "tag": c[4],
-                        "dubbed": bool(c[6]),
+                        "dubbed": c[0] in audio, "audioStatus": audio.get(c[0]),
                         "langs": c[5] or [],
                         "line": 0,
                         "speaker": "",
@@ -821,7 +823,7 @@ class Searcher:
                     "chapter": c[2],
                     "category": c[3],
                     "tag": c[4],
-                    "dubbed": bool(c[6]),
+                    "dubbed": c[0] in audio, "audioStatus": audio.get(c[0]),
                     "langs": c[5] or [],
                     "line": d[1],
                     "speaker": spk,
@@ -869,7 +871,7 @@ class Searcher:
                             "chapter": c[2],
                             "category": c[3],
                             "tag": c[4],
-                            "dubbed": bool(c[6]),
+                            "dubbed": c[0] in audio, "audioStatus": audio.get(c[0]),
                             "langs": c[5] or [],
                             "line": d[1],
                             "speaker": spk,
@@ -1196,6 +1198,16 @@ def _load_index(force: bool = False) -> Searcher:
     _SEARCHER.stats["loadSeconds"] = round(time.time() - t0, 2)
     _LOAD_ERROR = None
     return _SEARCHER
+
+
+def invalidate_indexes() -> None:
+    """准备页的子进程重建索引后，下次查询重新读盘。"""
+    global _SEARCHER, _LOAD_ERROR, _PINYIN_INDEX, _PINYIN_ERROR
+    with _LOAD_LOCK:
+        _SEARCHER = _LOAD_ERROR = None
+        _FRESH_CACHE.update(at=0.0, value=None)
+    with _PINYIN_LOCK:
+        _PINYIN_INDEX = _PINYIN_ERROR = None
 
 
 def get_searcher(force: bool = False) -> Searcher:

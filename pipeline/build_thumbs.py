@@ -46,11 +46,12 @@ EXT = ".png"
 _NAT = re.compile(r"(\d+)")
 
 
-def pick_source(d: Path) -> Path | None:
+def pick_source(d: Path, overlays=()) -> Path | None:
     """一个角色目录里挑代表变体：$1 → 同名 → 自然序第一张。"""
-    imgs = [p for p in d.iterdir() if p.is_file() and p.suffix.lower() == EXT]
+    files = [p for p in d.iterdir() if p.is_file() and f"{d.name}/{p.stem}".lower() not in overlays]
+    imgs = [p for p in files if p.suffix.lower() == EXT]
     if not imgs:
-        imgs = [p for p in d.iterdir() if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+        imgs = [p for p in files if p.suffix.lower() in (".jpg", ".jpeg", ".webp")]
     if not imgs:
         return None
     base = d.name
@@ -116,8 +117,18 @@ def main(argv: list[str] | None = None) -> int:
 
     jobs: list[tuple[str, str, str, int, int, bool]] = []
     no_src: list[str] = []
+    # 单独的脸片和整身立绘位于同一目录，不能把缺底图的脸片做成角色缩略图。
+    overlays = set()
+    catalog = CHARACTERS.parent / "character.json"
+    if catalog.is_file():
+        try:
+            groups = json.loads(catalog.read_bytes())
+            overlays = {row["face"].lower() for group in groups.values() if isinstance(group, dict)
+                        for row in group.get("array", []) if isinstance(row, dict) and isinstance(row.get("face"), str)}
+        except (OSError, TypeError, ValueError, AttributeError):
+            print("[thumbs] 角色表不可用，按文件名选择立绘", flush=True)
     for d in dirs:
-        src = pick_source(d)
+        src = pick_source(d, overlays)
         if not src:
             no_src.append(d.name)
             continue

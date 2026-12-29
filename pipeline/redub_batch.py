@@ -67,8 +67,8 @@ def main() -> None:
         return
 
     env = dict(os.environ)
-    env["HF_MODULES_CACHE"] = "F:/terrastory/_cache/hf_modules"
-    env["HF_HOME"] = "F:/terrastory/_cache/hf"
+    env["HF_MODULES_CACHE"] = str(ROOT / "_cache" / "hf_modules")
+    env["HF_HOME"] = str(ROOT / "_cache" / "hf")
     env["PYTHONIOENCODING"] = "utf-8"
 
     t0 = time.time()

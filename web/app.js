@@ -18,7 +18,7 @@
     { code: 'ko', label: '한국어', short: '韩' },
   ];
   const LANG_SHORT = Object.fromEntries(LANGS.map((l) => [l.code, l.short]));
-  const CAT_ORDER = ['主线剧情', '活动剧情', '故事集', '干员密录', '干员档案', '干员模组'];
+  const CAT_ORDER = ['主线剧情', '活动剧情', '故事集', '集成战略', '干员密录', '干员档案', '干员模组'];
   const STAGE_W = 1280, STAGE_H = 720;
   // PRTS StoryPlayer 的槽位横坐标：Ua={l:440,m:640,r:840}
   // （早先按 320/960 摆，两边各多推 120px，人物站得过开）
@@ -92,6 +92,7 @@
      1. 数据接口
      ========================================================== */
   let api = null;
+  let shelf;
 
   function makeElectronApi(T) {
     return {
@@ -116,14 +117,14 @@
       mode: boot.mode || 'http',
       caps,
       async boot() { return boot; },
-      async scene(id) {
-        const r = await fetch(apiUrl(`/api/scene/${encodeURIComponent(id)}`), { cache: 'no-store' });
+      async scene(id, preview = false) {
+        const r = await fetch(apiUrl(`/api/scene/${encodeURIComponent(id)}${preview ? '?preview=true' : ''}`), { cache: 'no-store' });
         if (!r.ok) return { ok: false, error: '章节正文读取失败' };
         const d = await r.json();
-        return { ok: true, id, entry: d.entry || null, lines: d.lines || [], audio: d.audio || null };
+        return { ok: true, id, entry: d.entry || null, lines: d.lines || [], audio: d.audio || null, sourceProvider: d.sourceProvider };
       },
       async media(id) {
-        if (!caps.media) return { ok: false, available: false, lines: [] };
+        if (!caps.media && !caps.assets) return { ok: false, available: false, lines: [] };
         const r = await fetch(apiUrl(`/api/media/${encodeURIComponent(id)}`), { cache: 'no-store' });
         if (!r.ok) return { ok: false, available: false, lines: [] };
         return r.json();
@@ -166,6 +167,7 @@
       for (const g of c.groups || []) {
         for (const ch of g.chapters || []) {
           entries.push({
+            chapterEn: g.titles?.en, publishedAt: g.publishedAt, catalogOrder: ch.catalogOrder,
             id: ch.id,
             title: ch.title,
             chapter: g.title,
@@ -178,7 +180,8 @@
             // /api/boot 有真实值；退化到 /api/catalog 时旧数据可能没有这两个字段，
             // 那就保持 null（「未知」），不要伪造成 false。
             hasMedia: ch.hasMedia === undefined ? null : !!ch.hasMedia,
-            hasScene: true,
+            hasScene: ch.hasScene !== false,
+            audioStatus: ch.audioStatus,
             hasAudio: ch.hasAudio === undefined ? null : !!ch.hasAudio,
           });
         }
@@ -203,7 +206,7 @@
     } catch { /* 继续退化 */ }
     // 纯 uvicorn（app.py）
     const cat = await fetch(apiUrl('/api/catalog'), { cache: 'no-store' }).then((r) => {
-      if (!r.ok) throw new Error('后端不可用');
+      if (!r.ok) throw new Error(r.status === 404 ? '缺少 catalog.json' : '后端不可用');
       return r.json();
     });
     let health = null;
@@ -300,23 +303,62 @@
   /* ==========================================================
      4. 启动
      ========================================================== */
+  function watchCatalog() {
+    if (!S.canDownload || !['electron', 'uvicorn'].includes(S.mode)) return;
+    const stat = $('#navStat');
+    const link = $('#navSetup');
+    function address() {
+      if (S.mode === 'electron' && !apiBase()) return '';
+      return apiUrl('/api/setup/catalog-check');
+    }
+    const stop = window.catalogUpdates.check(address, result => {
+      const available = window.catalogUpdates.notice(result);
+      if (available) {
+        link.classList.add('has-update');
+        link.title = available + '，可在下载管理里点「仅更新目录」';
+        stat.replaceChildren(h('span', { class: 'has-update' }, available));
+      }
+    });
+    window.addEventListener('pagehide', stop, {once: true});
+  }
+
   async function boot() {
     try {
       api = await detectApi();
       S.api = api;
       S.mode = api.mode;
       const b = await api.boot();
+      if (b.needsSetup) {
+        bootSub.textContent = '首次使用，正在打开欢迎页…';
+        if (S.mode !== 'electron') location.replace('welcome.html');
+        return;
+      }
+      S.canDownload = !!b.canDownload;
+      S.textOnly = !!b.textOnly;
+      $('#navSetup').hidden = !['uvicorn', 'electron'].includes(S.mode);
       S.stats = b.stats || {};
       S.entries = b.catalog || [];
-      S.progress = b.progress || { scenes: {} };
+      S.progress = (api.mode === 'electron' ? b.progress : await api.progressAll()) || { scenes: {} };
+      S.progress.scenes ||= {};
       S.tree = buildTree(S.entries);
       for (const e of S.entries) S.byId.set(e.id, e);
-      $('#navStat').textContent = S.mode === 'electron' ? 'LOCAL · ELECTRON' : S.mode === 'uvicorn' ? 'HTTP · UVICORN' : 'HTTP · DEV SERVER';
+      $('#navStat').textContent = S.mode === 'electron' ? 'LOCAL · 本地库' : 'HTTP · 本地库';
+      shelf = window.createStoryShelf({ S, api, apiUrl, h, go, toast, fmt, pad2, openStage, dubLabel, download,
+        pickText, pickSpk, readerLines, readThrough, cleanInline, relFromResource, viewEl });
       navEl.setAttribute('aria-hidden', 'false');
       document.body.classList.remove('view-boot');
+      window.addEventListener('hashchange', () => { route(); });
       await route();
       restoreStageScroll();
-      window.addEventListener('hashchange', () => { route(); });
+      watchCatalog();
+      try {
+        const updated = sessionStorage.getItem('ts.catalogResult');
+        sessionStorage.removeItem('ts.catalogResult');
+        if (updated) toast(updated);
+        const hint = sessionStorage.getItem('ts.stageDownloadHint');
+        sessionStorage.removeItem('ts.stageDownloadHint');
+        if (hint) toast(hint);
+      } catch { /* 无会话存储时仍可在详情页复查 */ }
       window.addEventListener('scroll', onScroll, { passive: true });
     } catch (e) {
       const msg = String((e && e.message) || e);
@@ -328,10 +370,8 @@
         wrap.className = 'boot-empty';
         wrap.innerHTML =
           '<div class="boot-empty-t">素材还没有准备好</div>'
-          + '<div class="boot-empty-d">首次使用需要先下载剧情与美术资源（约 8 GB）。'
-          + '在桌面版里双击 <b>TerraStory.exe</b> 会提示开始下载；'
-          + '源码运行时执行 <code>python pipeline/bootstrap.py</code>。</div>'
-          + '<div class="boot-empty-r">下载完成后刷新本页即可。</div>';
+          + '<div class="boot-empty-d">首次使用可以先准备剧情正文，演出与配音以后再补。</div>'
+          + '<a class="btn-fill" href="setup.html">打开准备页</a>';
         bootSub.appendChild(wrap);
       } else {
         bootSub.textContent = '载入失败：' + msg;
@@ -373,6 +413,7 @@
     destroyRail();
     S.reader = null;
     S.player = null;
+    if (S.disposeView) { S.disposeView(); S.disposeView = null; }
     sheetClose();
     window.scrollTo(0, 0);
   }
@@ -400,9 +441,11 @@
       return p;
     }
     const q = new URLSearchParams(queryPart || '');
-    setNav(view);
+    const fromStage = view === 'story' && q.get('from') === 'play';
+    setNav(fromStage ? 'play' : view === 'story' ? 'catalog' : view);
     const isStage = view === 'stage' || (view === 'play' && !!id);
     document.body.classList.toggle('view-catalog', view === 'catalog');
+    document.body.classList.toggle('view-story', view === 'story');
     document.body.classList.toggle('view-read', view === 'read');
     // 演出列表页是可以滚动的普通页面，#/play/<id> 才是整屏舞台
     document.body.classList.toggle('view-play', isStage);
@@ -410,12 +453,23 @@
     S.view = view;
     S.viewReady = null;
 
+    if (view === 'story') {
+      if (!shelf.detail(id, fromStage)) go('#/');
+      return;
+    }
     if (view === 'read') {
-      const target = id || recentChapter();
+      const target = id || recentChapter() || S.entries.find(e => e.hasScene)?.id || S.entries[0]?.id;
       if (!target) return go('#/');
+      // 记录实际打开的章节，避免后退时按刚更新的进度再次打开下一章。
+      if (!id) {
+        const url = '#/read/' + encodeURIComponent(target) + (queryPart ? '?' + queryPart : '');
+        history.replaceState(history.state, '', url);
+      }
       S.viewReady = viewReader(target, {
         compare: q.has('dual') ? (q.get('dual') || null) : undefined,
         lang: q.get('lang') || undefined,
+        listen: q.get('listen') === '1',
+        review: q.get('review') === '1',
         line: q.has('line') ? Number(q.get('line')) : undefined,
       });
       return S.viewReady;
@@ -442,8 +496,7 @@
     if (view === 'gen' || view === 'search') {
       // 生成 / 搜索是独立页面（web/gen.html、web/search.html），各带导航；
       // 这里只负责把 #/gen、#/search 跳过去，保留 hash 便于深链。
-      const page = location.pathname.replace(/[^/]*$/, view + '.html');
-      location.replace(page + (location.hash || ''));
+      location.replace(view + '.html' + location.hash);
       return null;
     }
     S.viewReady = viewCatalog();
@@ -459,15 +512,110 @@
         (k === 'play' && (view === 'play' || view === 'stage')) ||
         (k === 'gen' && view === 'gen') ||
         (k === 'search' && view === 'search'));
+      if (a.classList.contains('is-active')) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
     }
+  }
+
+  let pendingDownload = false;
+  async function download(what, e) {
+    if (pendingDownload) { toast('已有任务在进行，可在下载管理查看进度'); return; }
+    pendingDownload = true;
+    const startHash = location.hash;
+    const started = Date.now();
+    const label = h('span', {}, '正在连接…');
+    const link = h('a', { href: 'setup.html?from=library' }, '查看任务 ›');
+    const panel = h('div', { class: 'ss-download', role: 'status' }, label, link);
+    document.body.append(panel);
+    const request = async (path, options) => {
+      const res = await fetch(apiUrl('/api/setup/' + path), options);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '下载服务不可用');
+      return data;
+    };
+    try {
+      if (S.mode === 'electron' && !apiBase()) {
+        for (let n = 0; n < 40 && !apiBase(); n++) await sleep(250);
+        if (!apiBase()) throw new Error('下载服务还在启动，请稍后重试');
+      }
+      const task = await request('start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ what, sceneId: e.id }) });
+      if (task.reused) throw new Error('已有下载在进行，请先在下载管理查看进度');
+      let hint = '';
+      for (;;) {
+        const job = await request('job/' + encodeURIComponent(task.jobId) + '?tail=1');
+        if (job.status === 'done') {
+          hint = job.hint || '';
+          break;
+        }
+        if (!['running', 'queued'].includes(job.status)) throw new Error(job.hint || '任务已停止，可再次点击继续下载');
+        const wait = Math.max(0, Math.floor((Date.now() - started) / 1000));
+        label.textContent = [job.label, job.phase, job.percent > 0 && Math.floor(job.percent) + '%',
+          '已用 ' + wait + ' 秒'].filter(Boolean).join('　');
+        await sleep(750);
+      }
+      if (what === 'book') {
+        for (const ch of S.entries) {
+          if (ch.category === e.category && (ch.groupId || ch.id) === (e.groupId || e.id)) ch.hasScene = true;
+        }
+      } else e.hasScene = true;
+      if (what === 'stage') e.hasMedia = true;
+      if (location.hash !== startHash) { toast(hint || '下载完成，已保存在本机'); return; }
+      if (hint && what === 'chapter') toast(hint);
+      else if (hint) {
+        try { sessionStorage.setItem('ts.stageDownloadHint', hint); } catch { toast(hint); }
+      }
+      if (what === 'chapter') {
+        sheetClose();
+        if (S.view === 'read') await route();
+        else go('#/read/' + encodeURIComponent(e.id));
+      } else location.reload();
+    } catch (err) {
+      if (what === 'stage' && !e.hasScene) {
+        const text = await api.scene(e.id, true).catch(() => null);
+        if (text?.ok) {
+          e.hasScene = true;
+          if (location.hash === startHash && S.view === 'story') await route();
+        }
+      }
+      toast(err.message || '下载失败，可在下载管理查看任务');
+    } finally {
+      panel.remove();
+      pendingDownload = false;
+    }
+  }
+
+  // 续读位置可以后退。人物和插画的解锁范围保留每章读过的最远一句，兼容旧存档。
+  function readThrough(id) {
+    const p = S.progress.scenes[id];
+    return Number.isInteger(p?.readThrough) ? p.readThrough
+      : Number.isInteger(p?.line) ? p.line : -1;
+  }
+  function remember(id, position, seen = -1) {
+    const previous = S.progress.scenes[id];
+    const through = readThrough(id);
+    const now = Date.now();
+    if (position.mode === 'read') {
+      position.readThrough = Math.max(through, position.line, seen);
+      position.readAt = now;
+    } else if (through >= 0) {
+      position.readThrough = through;
+      position.line = previous.line;
+      position.readAt = previous.readAt ?? previous.at;
+    }
+    S.progress.scenes[id] = { ...position, at: now };
+    return api.progressSet(id, position).catch(() => toast('未能保存进度'));
   }
 
   function recentChapter() {
     let best = null;
     for (const [id, p] of Object.entries(S.progress.scenes || {})) {
-      if (!best || (p.at || 0) > (best.p.at || 0)) best = { id, p };
+      if (!S.byId.has(id)) continue;
+      if (!Number.isInteger(p.line) || p.line < 0 || S.byId.get(id).hasScene === false) continue;
+      const at = (p.readAt ?? p.at) || 0;
+      if (!best || at > best.at) best = { id, at };
     }
-    return best ? best.id : (S.entries[0] && S.entries[0].id);
+    return best?.id || null;
   }
 
   /* ==========================================================
@@ -567,38 +715,10 @@
   /* ==========================================================
      6. 目录页
      ========================================================== */
-  function statNumber(v) {
-    return v === null || v === undefined ? '—' : fmt(v);
-  }
-
   async function viewCatalog() {
     viewEl.innerHTML = '';
-    const hero = h('section', { class: 'hero' },
-      h('div', { class: 'hero-inner' },
-        h('div', { class: 'hero-eyebrow' }, 'Arknights · Offline Story Archive'),
-        h('h1', { class: 'hero-title' }, '泰拉故事'),
-        h('div', { class: 'hero-rule' }),
-        h('p', { class: 'hero-lede' },
-          '《明日方舟》剧情离线档案。',
-          h('em', {}, '三千余章'), '正文与演出数据落盘于本机，',
-          '五语对照阅读、逐句播放本地合成的配音，',
-          '或让画面按原始演出脚本重新走一遍。'),
-        h('div', { class: 'hero-stats' },
-          statCell(S.stats.chapters, '章节条目'),
-          statCell(S.stats.scenes, '章节正文'),
-          statCell(S.stats.media, '演出数据'),
-          statCell(S.stats.dubbed, '已配章节')),
-        h('div', { class: 'search-row' },
-          h('span', { class: 'slabel' }, '检索'),
-          h('input', {
-            id: 'q', type: 'search', placeholder: '标题 / 章节 / 标签 / 干员名…', autocomplete: 'off',
-            oninput: (e) => filterCatalog(e.target.value.trim()),
-          }),
-          h('span', { class: 'scount', id: 'scount' }, '')),
-      ),
-      h('div', { class: 'hero-scroll', 'aria-hidden': 'true' }, h('i'), 'SCROLL'));
-
-    viewEl.appendChild(hero);
+    document.title = '泰拉故事 · 本地剧情库';
+    shelf.home(filterCatalog);
 
     // 左侧分类索引
     const mini = h('nav', { class: 'mini', 'aria-hidden': 'true' });
@@ -632,8 +752,8 @@
         const chaps = h('div', { class: 'chaps' });
         for (const e of g.chapters) chaps.appendChild(chapChip(e, counts.get(e.title) > 1));
         groups.appendChild(h('div', { class: 'group', dataset: { gid: g.id } },
-          h('div', { class: 'group-name' }, g.title,
-            h('small', {}, `${g.chapters.length} 章`)),
+          h('a', { class: 'group-name', href: shelf.href(g), title: '查看故事详情' }, g.title,
+            h('small', {}, `${g.chapters.length} 章　详情 ›`)),
           chaps));
       }
       viewEl.appendChild(h('section', { class: 'cat', id: 'cat-' + i },
@@ -658,17 +778,14 @@
         }
       }, { rootMargin: '-45% 0px -50% 0px' });
       for (const sec of viewEl.querySelectorAll('.cat')) io.observe(sec);
+      const dispose = S.disposeView;
+      S.disposeView = () => { io.disconnect(); dispose?.(); };
     }
     $('#scount').textContent = `${fmt(S.entries.length)} 条`;
     attachPageRail({ name: 'catalog', ariaLabel: '目录结构滑轨', marks: catalogRailMarks });
+    shelf.restore();
     onScroll();
     return 'catalog';
-  }
-
-  function statCell(v, label) {
-    return h('div', { class: 'hero-stat' },
-      h('b', {}, statNumber(v)),
-      h('span', {}, label));
   }
 
   function tagSuffix(tag) {
@@ -681,14 +798,22 @@
 
   function chapCode(e) {
     const t = (e.tag || '').split('·')[0].trim();
-    if (t && t.length <= 6 && !/^(幕间|干员档案|干员模组|第\d节)$/.test(t)) return t;
-    return pad2(e.seq);
+    if (t && t.length <= 10 && !/^(幕间|干员档案|干员模组|第\d节)$/.test(t)) return t;
+    return pad2((e.seq || 0) + 1);
+  }
+
+  function dubLabel(e) {
+    const a = e.audioStatus;
+    if (!a?.count) return e.hasAudio ? '有配音' : '未配音';
+    if (!a.total) return '有配音 · ' + fmt(a.count) + ' 句';
+    return a.count === a.total ? '已配齐' : '部分配音 · ' + a.count + '/' + a.total;
   }
 
   function chapChip(e, dup) {
     const badges = h('span', { class: 'chap-badges' });
+    if (S.canDownload && !e.hasScene) badges.appendChild(h('i', { title: '正文尚未下载' }, '↓'));
     if (e.hasMedia) badges.appendChild(h('i', { class: 'b-media', title: '有演出数据' }, '◈'));
-    if (e.hasAudio) badges.appendChild(h('i', { class: 'b-audio', title: '有已生成配音' }, '♪'));
+    if (e.hasAudio) badges.appendChild(h('i', { class: 'b-audio', title: dubLabel(e) }, '♪'));
     const tag = e.tag || '';
     const suffix = dup ? tagSuffix(tag) : '';
     return h('button', {
@@ -709,11 +834,11 @@
     for (const sec of viewEl.querySelectorAll('.cat')) {
       let secShown = 0;
       for (const grp of sec.querySelectorAll('.group')) {
-        const gname = $('.group-name', grp).textContent.toLowerCase();
+        const gname = $('.group-name', grp).firstChild.textContent.toLowerCase();
         let grpShown = 0;
         for (const chip of grp.querySelectorAll('.chap')) {
           const e = S.byId.get(chip.dataset.id) || {};
-          const hay = `${e.title || ''} ${e.chapter || ''} ${e.category || ''} ${e.tag || ''} ${e.id}`.toLowerCase();
+          const hay = `${e.title || ''} ${e.chapter || ''} ${e.chapterEn || ''} ${e.category || ''} ${e.tag || ''} ${e.id}`.toLowerCase();
           const hit = !needle || hay.includes(needle) || gname.includes(needle);
           chip.style.display = hit ? '' : 'none';
           if (hit) grpShown++;
@@ -724,6 +849,8 @@
       sec.style.display = secShown || !needle ? '' : 'none';
       shown += secShown;
     }
+    const empty = $('#shelfEmpty');
+    if (empty) empty.hidden = shown !== 0;
     const sc = $('#scount');
     if (sc) sc.textContent = needle ? `${fmt(shown)} 条匹配` : `${fmt(S.entries.length)} 条`;
     /* 过滤会隐藏整组，刻度要跟着重排（marks() 已跳过零高度分组） */
@@ -748,12 +875,12 @@
       h('span', { class: 'pl-code' }, chapCode(e)),
       h('span', { class: 'pl-body' },
         h('span', { class: 'pl-name' }, e.title),
-        h('span', { class: 'pl-sub' }, e.tag || e.category)),
+        h('span', { class: 'pl-sub' }, (e.tag || '').split('·').slice(1).join('·').trim() || e.category)),
       h('span', { class: 'pl-right' },
         h('i', {
           class: 'pl-badge ' + (dub ? 'is-dub' : 'is-nodub'),
           title: dub ? '本机已生成逐句配音' : '还没有配音（演出只放音效 / BGM）',
-        }, dub ? '已配音' : '未配音'),
+        }, dubLabel(e)),
         h('span', { class: 'pl-enter' }, '进入演出', h('em', {}, '›'))));
   }
 
@@ -766,7 +893,7 @@
         let grpShown = 0;
         for (const row of grp.querySelectorAll('.pl-row')) {
           const e = S.byId.get(row.dataset.playId) || {};
-          const hay = `${e.title || ''} ${e.chapter || ''} ${e.category || ''} ${e.tag || ''} ${e.id}`.toLowerCase();
+          const hay = `${e.title || ''} ${e.chapter || ''} ${e.chapterEn || ''} ${e.category || ''} ${e.tag || ''} ${e.id}`.toLowerCase();
           const hit = !needle || hay.includes(needle);
           row.style.display = hit ? '' : 'none';
           if (hit) grpShown++;
@@ -778,50 +905,22 @@
       shown += secShown;
     }
     const el = $('#plcount');
+    const empty = $('#plEmpty');
+    if (empty) empty.hidden = shown > 0;
     if (el) el.textContent = needle ? `${fmt(shown)} 章匹配` : `${fmt(shown)} 章`;
     if (S.rail) S.rail.refresh();
   }
 
   async function viewPlayList() {
     viewEl.innerHTML = '';
-    const caps = (S.api && S.api.caps) || {};
     const media = S.entries.filter((e) => e.hasMedia === true);
-    const dubbed = media.filter((e) => e.hasAudio === true).length;
-    const tree = buildTree(media);
-
-    viewEl.appendChild(h('section', { class: 'hero pl-hero' },
-      h('div', { class: 'hero-inner' },
-        h('div', { class: 'hero-eyebrow' }, 'ScenarioSimulator · 演出回放'),
-        h('h1', { class: 'hero-title' }, '演出'),
-        h('div', { class: 'hero-rule' }),
-        h('p', { class: 'hero-lede' },
-          '按 PRTS 原始演出脚本重走一遍：立绘、背景、CG、音效，以及本机合成的逐句配音。',
-          h('em', {}, fmt(media.length) + ' 章'), '已镜像演出数据，点击任意一行直接进入。'),
-        h('div', { class: 'hero-stats' },
-          statCell(media.length, '可回放章节'),
-          statCell(dubbed, '已配音'),
-          statCell(tree.length, '分类'),
-          statCell(media.length ? (dubbed / media.length * 100).toFixed(1) + '%' : '—', '配音覆盖')),
-        h('div', { class: 'search-row' },
-          h('span', { class: 'slabel' }, '检索'),
-          h('input', {
-            id: 'plq', type: 'search', autocomplete: 'off',
-            placeholder: '活动 / 章节 / 标签 / sceneId…',
-            oninput: (ev) => filterPlayList(ev.target.value.trim()),
-          }),
-          h('span', { class: 'scount', id: 'plcount' }, `${fmt(media.length)} 章`)))));
-
+    shelf.playList(media, filterPlayList);
     if (!media.length) {
-      viewEl.appendChild(h('section', { class: 'cat' },
-        h('div', { class: 'cat-inner' },
-          h('div', { class: 'cat-empty' },
-            caps.media === false
-              ? '当前运行方式没有演出数据接口：用 `cd desktop && npm start` 打开桌面版。'
-              : '还没有镜像演出数据（data/library/media 为空）：先跑 pipeline/fetch_assets.py。'))));
       document.title = '演出 · 泰拉故事';
       onScroll();
       return 'play';
     }
+    const tree = buildTree(media);
 
     // 左侧分类索引（和目录页同一套 .mini）
     const mini = h('nav', { class: 'mini', 'aria-hidden': 'true' });
@@ -869,10 +968,13 @@
         }
       }, { rootMargin: '-45% 0px -50% 0px' });
       for (const sec of viewEl.querySelectorAll('.cat')) io.observe(sec);
+      const dispose = S.disposeView;
+      S.disposeView = () => { io.disconnect(); dispose?.(); };
     }
 
     document.title = '演出 · 泰拉故事';
     attachPageRail({ name: 'playlist', ariaLabel: '演出章节滑轨', marks: playlistRailMarks });
+    if ($('#plq')?.value) filterPlayList($('#plq').value.trim());
     onScroll();
     return 'play';
   }
@@ -887,10 +989,12 @@
   function simHostUrl(sceneId, opt) {
     const q = new URLSearchParams();
     q.set('scene', sceneId);
+    if (S.byId.get(sceneId)?.hasAudio === false) q.set('voice', 'none');
     // 返回目标 = 进入演出前所在的界面（保留 hash，比如 #/play 列表或 #/read/<id>），
     // 不再一律回目录首页——剧情有 2000+ 章，回去等于让用户重新翻。
     const back = `${location.origin}${location.pathname}${location.search}${location.hash || '#/'}`;
     q.set('back', back);
+    if (opt?.fromLibrary) q.set('from', 'library');
     // 顺手记住滚动位置，回来时恢复（长列表尤其重要）
     try {
       sessionStorage.setItem('ts.stageBack', JSON.stringify({
@@ -910,7 +1014,7 @@
 
   function openStage(sceneId, opt) {
     if (!sceneId) return null;
-    const url = simHostUrl(sceneId, opt);
+    const url = simHostUrl(sceneId, { ...opt, fromLibrary: true });
     // 两套引擎二选一：默认 PRTS 官方引擎；?engine=classic 或 hash 路由走后备
     if (opt && opt.engine === 'classic') {
       go('#/play/' + encodeURIComponent(sceneId));
@@ -933,7 +1037,7 @@
     panel.innerHTML = '';
     const langs = (e.langs || ['zh']).map((lg) => h('i', {}, LANG_SHORT[lg] || lg));
     const hasMedia = e.hasMedia === null ? null : !!e.hasMedia;
-    const canPlay = S.api.caps.media && hasMedia !== false;
+    const canPlay = (S.api.caps.media || S.api.caps.assets) && hasMedia !== false;
 
     panel.append(
       h('button', { class: 'sheet-close', onclick: sheetClose, 'aria-label': '关闭' }, '✕'),
@@ -942,18 +1046,20 @@
       h('div', { class: 'sheet-chapter' }, e.tag || ''),
       h('div', { class: 'sheet-rule' }),
       h('dl', { class: 'sheet-meta' },
-        h('dt', {}, '编号'), h('dd', {}, pad2(e.seq) + (e.total ? ` / ${pad2(e.total)}` : '')),
+        h('dt', {}, '编号'), h('dd', {}, pad2((e.seq || 0) + 1) + (e.total ? ` / ${pad2(e.total)}` : '')),
         h('dt', {}, '语言'), h('dd', {}, h('span', { class: 'lang' }, ...langs)),
         h('dt', {}, '演出数据'), h('dd', {}, hasMedia === null
           ? h('span', { class: 'no' }, '未知')
           : hasMedia ? h('span', { class: 'yes' }, '已镜像') : h('span', { class: 'no' }, '未镜像')),
         h('dt', {}, '本地配音'), h('dd', {}, e.hasAudio
-          ? h('span', { class: 'yes' }, '已生成')
+          ? h('span', { class: 'yes' }, dubLabel(e))
           : h('span', { class: 'no' }, '未生成')),
         h('dt', {}, '章节 ID'), h('dd', { style: { fontSize: '10px', letterSpacing: '.04em', color: 'rgba(233,231,226,.34)' } }, e.id),
       ),
       h('div', { class: 'sheet-actions' },
-        h('button', { class: 'btn-fill', onclick: () => { sheetClose(); go('#/read/' + encodeURIComponent(e.id)); } }, '阅读文本'),
+        S.canDownload && !e.hasScene
+          ? h('button', { class: 'btn-fill', onclick: () => { sheetClose(); download('chapter', e); } }, '下载本章并阅读')
+          : h('button', { class: 'btn-fill', onclick: () => { sheetClose(); go('#/read/' + encodeURIComponent(e.id)); } }, '阅读文本'),
         h('button', {
           class: 'btn-line',
           disabled: !canPlay,
@@ -963,7 +1069,9 @@
       ),
       h('div', { class: 'sheet-foot' },
         h('span', {}, '演出引擎：PRTS ScenarioSimulator（本地化）')),
-      h('div', { class: 'sheet-id' }, e.id),
+      h('div', { class: 'sheet-id' },
+        h('a', { href: '#/story/' + encodeURIComponent(e.id) }, '故事详情 ›'),
+        e.hasScene && S.mode !== 'dev-server' && h('a', { href: '#/gen/' + encodeURIComponent(e.id) }, '本地配音 ›')),
     );
     sheetEl.hidden = false;
     document.body.classList.add('sheet-open');
@@ -1037,9 +1145,19 @@
     if (!line) return '';
     return stripRich(line['spk_' + lang] || line.spk_zh || '');
   }
+  function readerLines(data) {
+    return (data?.lines || []).filter(l => pickText(l, 'zh') || pickText(l, 'en') ||
+      (l.type === 'choice' && l.options?.length));
+  }
 
   async function viewReader(id, opt) {
     opt = opt || {};
+    let reviewing = !!opt.review;
+    const readerUrl = key => '#/read/' + encodeURIComponent(key);
+    const chapterUrl = key => readerUrl(key) + (reviewing ? '?review=1' : '');
+    const saveReading = (line, seen) => {
+      if (!reviewing && S.reader === R) return remember(id, { line, mode: 'read' }, seen);
+    };
     if (opt.lang) S.lang = opt.lang;
     if (opt.compare !== undefined) S.compare = opt.compare || null;
     const entry = S.byId.get(id) || { id, title: id, chapter: '', category: '', tag: '', seq: 0, total: 1, langs: ['zh'] };
@@ -1077,7 +1195,7 @@
           for (const e of hits.slice(0, 80)) {
             body.appendChild(h('button', {
               class: 'rail-chap' + (e.id === id ? ' is-cur' : ''),
-              onclick: () => go('#/read/' + encodeURIComponent(e.id)),
+              onclick: () => go(chapterUrl(e.id)),
             }, e.title));
             n++;
           }
@@ -1101,7 +1219,7 @@
             body.appendChild(h('button', {
               class: 'rail-chap' + (e.id === id ? ' is-cur' : ''),
               title: e.tag,
-              onclick: () => { if (e.id !== id) go('#/read/' + encodeURIComponent(e.id)); },
+              onclick: () => { if (e.id !== id) go(chapterUrl(e.id)); },
             }, e.title + suf));
           }
         }
@@ -1120,10 +1238,18 @@
       h('div', { class: 'crumbs' }, h('span', {}, entry.category), h('span', { class: 'sep' }),
         h('span', {}, entry.chapter), h('span', { class: 'sep' }), h('span', {}, entry.tag || '—')),
       h('h1', { class: 'reader-title' }, entry.title),
-      h('div', { class: 'reader-sub' }, entry.id),
+      h('a', { class: 'reader-sub album-link', href: '#/story/' + encodeURIComponent(id) }, '‹ ' + (entry.chapter || '故事详情')),
       h('div', { class: 'skeleton', style: { padding: '40px 0' } }, h('div', { class: 'sk-line' }), h('div', { class: 'sk-line' }))));
 
-    const data = await api.scene(id);
+    if (S.canDownload && !entry.hasScene) {
+      const skeleton = $('.skeleton', main);
+      skeleton.replaceWith(h('div', { class: 'cat-empty' },
+        h('p', {}, '这章还没有保存到本机。'),
+        h('button', { class: 'btn-fill', onclick: () => download('chapter', entry) }, '下载本章并阅读')));
+      return 'reader';
+    }
+    const data = await api.scene(id, true).catch(() => ({ ok: false, error: '章节未下载或文件无法读取，请在准备页检查素材。' }));
+    if (!main.isConnected) return;
     if (!data.ok) {
       main.innerHTML = '';
       main.appendChild(h('div', { class: 'reader-inner' },
@@ -1132,9 +1258,16 @@
     }
 
     // ---- 过滤掉完全没有文本的行
-    const lines = (data.lines || []).filter((l) => pickText(l, 'zh') || pickText(l, 'en') || (l.type === 'choice' && (l.options || []).length));
+    const lines = readerLines(data);
     const audioMap = new Map();
     if (data.audio && data.audio.items) for (const it of data.audio.items) audioMap.set(it.key, it);
+
+    if (!lines.length) {
+      main.replaceChildren(h('div', { class: 'reader-inner' },
+        h('div', { class: 'cat-empty' }, '本章暂无可读台词。'),
+        h('a', { href: '#/story/' + encodeURIComponent(id) }, '返回故事详情')));
+      return 'reader';
+    }
 
     // ---- 播放器状态
     const R = {
@@ -1147,18 +1280,32 @@
       playing: false,
       destroy() {
         clearTimeout(this._t);
-        if (S.audio) { try { S.audio.pause(); } catch { /* noop */ } }
+        clearTimeout(this.scrollTimer);
+        window.removeEventListener('scroll', onReaderScroll);
+        for (const type of scrollInputs) window.removeEventListener(type, onScrollInput);
+        if (S.audio) {
+          S.audio.pause();
+          S.audio = null;
+        }
         document.removeEventListener('keydown', this.onKey);
       },
     };
     S.reader = R;
 
+    // 备用源可能仅有简中。按本章真实内容显示语言，不改动其他章节的偏好。
+    const fallback = (data.sourceProvider || data.entry?.sourceProvider) === 'gamedata';
+    const choices = fallback ? LANGS.filter(l => lines.some(line => line[l.code] ||
+      line.options?.some?.(option => option?.[l.code]))) : LANGS;
+    if (!choices.length) choices.push(LANGS[0]);
+    let activeLang = choices.some(l => l.code === S.lang) ? S.lang : choices[0].code;
+    let activeCompare = activeLang !== S.compare && choices.some(l => l.code === S.compare) ? S.compare : null;
     // ---- 头部工具
     const langSel = h('select', { class: 'select' },
-      ...LANGS.map((l) => h('option', { value: l.code, selected: l.code === S.lang }, l.label)));
+      ...choices.map((l) => h('option', { value: l.code, selected: l.code === activeLang }, l.label)));
     const cmpSel = h('select', { class: 'select' },
       h('option', { value: '' }, '无对照'),
-      ...LANGS.filter((l) => l.code !== S.lang).map((l) => h('option', { value: l.code, selected: l.code === S.compare }, l.label)));
+      ...choices.filter((l) => l.code !== activeLang).map((l) => h('option', { value: l.code, selected: l.code === activeCompare }, l.label)));
+    if (choices.length < 2) langSel.disabled = cmpSel.disabled = true;
     const playAllBtn = h('button', { class: 'ghost', disabled: !audioMap.size, title: audioMap.size ? '' : '这一章还没有生成配音',
       onclick: () => { R.auto = true; updateBar(); playLine(R.active); } }, '连播全章');
 
@@ -1166,11 +1313,12 @@
       h('div', { class: 'crumbs' }, h('span', {}, entry.category), h('span', { class: 'sep' }),
         h('span', {}, entry.chapter), h('span', { class: 'sep' }), h('span', {}, entry.tag || '—')),
       h('h1', { class: 'reader-title' }, entry.title),
-      h('div', { class: 'reader-sub' }, entry.id),
+      h('a', { class: 'reader-sub album-link', href: '#/story/' + encodeURIComponent(id) }, '‹ ' + (entry.chapter || '故事详情')),
       h('div', { class: 'reader-meta' },
         h('span', {}, '正文 ', h('b', {}, lines.length), ' 句'),
         h('span', {}, '配音 ', h('b', {}, audioMap.size), ' 句'),
-        h('span', {}, '语言 ', h('b', {}, (entry.langs || ['zh']).map((x) => LANG_SHORT[x] || x).join(' / '))),
+        h('span', {class: fallback ? 'reader-fallback' : ''}, fallback ? '备用源 · ' : '语言 ',
+          h('b', {}, fallback ? choices.map(l => l.label).join(' / ') : (entry.langs || ['zh']).map(x => LANG_SHORT[x] || x).join(' / '))),
         h('span', {}, '演出数据 ', h('b', {}, entry.hasMedia ? '有' : entry.hasMedia === null ? '未知' : '无'))),
       h('div', { class: 'reader-tools' },
         h('span', { class: 'tool-label' }, '主语言'), langSel,
@@ -1182,6 +1330,26 @@
     const linesBox = h('div', { class: 'lines' });
     const inner = h('div', { class: 'reader-inner' }, head, linesBox);
     main.innerHTML = '';
+    let reviewBar;
+    if (reviewing) {
+      const last = recentChapter();
+      const previous = last && S.progress.scenes[last];
+      const title = last ? S.byId.get(last).title + ' · 第 ' + (previous.line + 1) + ' 句' : '';
+      const resume = last
+        ? h('a', { href: readerUrl(last), title }, '回到上次阅读')
+        : h('a', { href: '#/story/' + encodeURIComponent(id) }, '返回故事详情');
+      reviewBar = h('div', { class: 'reader-review' },
+        h('strong', {}, '临时回看'), h('span', {}, '不更新阅读进度'), resume,
+        h('button', { type: 'button', onclick: () => {
+          reviewing = false;
+          saveReading(R.active);
+          reviewBar.remove();
+          try { history.replaceState(null, '', readerUrl(id)); }
+          catch { go(readerUrl(id)); }
+          S.rail?.refresh();
+        } }, '从这里继续'));
+      main.appendChild(reviewBar);
+    }
     main.appendChild(inner);
 
     /* ---- 滑轨结构单元 ----
@@ -1214,12 +1382,12 @@
         let label;
         if (line.type === 'choice') {
           const op = (line.options || [])[0];
-          label = '选择 · ' + (cleanInline(pickText(op || {}, S.lang)) || String(idx + 1));
+          label = '选择 · ' + (cleanInline(pickText(op || {}, activeLang)) || String(idx + 1));
         } else if (line.type === 'screen') {
-          label = '场景 · ' + (cleanInline(pickText(line, S.lang)) || String(idx + 1));
+          label = '场景 · ' + (cleanInline(pickText(line, activeLang)) || String(idx + 1));
         } else {
-          const spk = cleanInline(pickSpk(line, S.lang)) || '旁白';
-          const txt = cleanInline(pickText(line, S.lang));
+          const spk = cleanInline(pickSpk(line, activeLang)) || '旁白';
+          const txt = cleanInline(pickText(line, activeLang));
           label = `${spk} · ${txt || '……'}`;
         }
         return { label: clipText(label, 34), index: idx, y: docTop(rows[k]) };
@@ -1228,10 +1396,10 @@
 
     // ---- 行渲染
     function hasRealAlt() {
-      if (!S.compare) return false;
+      if (!activeCompare) return false;
       return lines.some((l) => {
-        const a = pickText(l, S.compare);
-        return a && a !== pickText(l, S.lang);
+        const a = pickText(l, activeCompare);
+        return a && a !== pickText(l, activeLang);
       });
     }
     function renderLines() {
@@ -1239,15 +1407,15 @@
       const dual = hasRealAlt();
       const note = $('#cmpNote', main);
       if (note) {
-        note.textContent = S.compare && !dual
-          ? `这一章没有 ${LANG_SHORT[S.compare] || S.compare} 译文，已按${LANG_SHORT[S.lang] || S.lang}显示`
+        note.textContent = activeCompare && !dual
+          ? `这一章没有 ${LANG_SHORT[activeCompare] || activeCompare} 译文，已按${LANG_SHORT[activeLang] || activeLang}显示`
           : '';
       }
       R.lines.forEach((line, i) => {
-        const text = pickText(line, S.lang);
-        const altText = dual ? pickText(line, S.compare) : '';
+        const text = pickText(line, activeLang);
+        const altText = dual ? pickText(line, activeCompare) : '';
         const alt = altText && altText !== text ? altText : '';
-        const spk = pickSpk(line, S.lang);
+        const spk = pickSpk(line, activeLang);
         const isChoice = line.type === 'choice';
         const row = h('div', {
           class: 'line' + (isChoice ? ' choice' : '') + (spk ? '' : ' narr'),
@@ -1269,11 +1437,19 @@
         row.appendChild(head2);
 
         const body = h('div', { class: 'line-body' + (dual ? ' is-dual' : '') });
+        if (line.illustration && /^images\/[\w-]+\.png$/.test(line.illustration)) {
+          body.appendChild(h('img', { class: 'reader-art', alt: entry.title, loading: 'lazy',
+            src: api.assetUrl('assets/' + line.illustration), onerror: (ev) => { ev.target.hidden = true; } }));
+        }
         if (isChoice) {
           const list = h('div', { class: 'choice-list' });
           (line.options || []).forEach((op, k) => {
-            const t = pickText(op, S.lang) || pickText(op, 'zh');
-            list.appendChild(h('div', { class: 'choice-opt', onclick: () => toast('选项分支未实现：' + t) },
+            const t = pickText(op, activeLang) || pickText(op, 'zh');
+            const target = op.target == null ? -1 : R.lines.findIndex((r) => r.nodeId === op.target);
+            list.appendChild(h('button', { class: 'choice-opt', type: 'button', onclick: () => {
+              if (target >= 0) selectLine(target, { play: false });
+              else toast('此选项没有后续文本');
+            } },
               h('em', {}, String(k + 1).padStart(2, '0')), t));
           });
           body.appendChild(list);
@@ -1291,21 +1467,59 @@
     }
 
     // ---- 选中 / 进度
-    let saveTimer = null;
     function markActive() {
       const rows = linesBox.children;
       for (let i = 0; i < rows.length; i++) rows[i].classList.toggle('is-active', i === R.active);
     }
+    // 恢复书签、定位原文也会触发 scroll，只有读者主动滚到页底才解锁末句。
+    const scrollInputs = ['wheel', 'touchmove', 'pointerdown'];
+    function onScrollInput(e) {
+      if (e.type === 'pointerdown' && e.clientX < document.documentElement.clientWidth) return;
+      if (e.type === 'wheel' && e.deltaY <= 0) return;
+      R.scrollIntentUntil = performance.now() + 1200;
+    }
+    // 纯阅读时滚过已选行才移动书签，保留手动选句及播放中的精确位置。
+    function onReaderScroll() {
+      clearTimeout(R.scrollTimer);
+      if (R.playing || R.auto) return;
+      const fromUser = R.scrollIntentUntil > performance.now();
+      R.scrollTimer = setTimeout(() => {
+        if (S.reader !== R || R.playing || R.auto) return;
+        const rows = linesBox.children;
+        const active = rows[R.active].getBoundingClientRect();
+        const top = navEl.offsetHeight + (reviewBar?.offsetHeight || 0), bottom = innerHeight - bar.offsetHeight;
+        const atEnd = fromUser && window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
+        const seen = atEnd ? rows.length - 1 : -1;
+        if (active.bottom > top && active.top < bottom) {
+          if (seen > readThrough(id)) saveReading(R.active, seen);
+          return;
+        }
+        let lo = 0, hi = rows.length - 1;
+        const y = top + (bottom - top) / 3;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (rows[mid].getBoundingClientRect().bottom < y) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo !== R.active) selectLine(lo, { scroll: false, seen });
+      }, 180);
+    }
     function selectLine(i, opt) {
       if (i < 0 || i >= R.lines.length) return;
+      clearTimeout(R.scrollTimer);
+      if (opt?.scroll !== false) R.scrollIntentUntil = 0;
       R.active = i;
       markActive();
       const row = linesBox.children[i];
       if (row && (!opt || opt.scroll !== false)) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
       updateBar();
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => { api.progressSet(id, { line: R.active, mode: 'read' }); }, 500);
       if (opt && opt.play) playLine(i);
+      else {
+        if (S.audio) S.audio.pause();
+        R.playing = false;
+        updateBar();
+        saveReading(i, opt?.seen);
+      }
     }
 
     // ---- 音频
@@ -1314,13 +1528,14 @@
         S.audio = new Audio();
         S.audio.preload = 'auto';
         S.audio.addEventListener('ended', () => {
+          if (S.reader !== R) return;
           R.playing = false;
           if (R.auto) {
             const n = nextWithAudio(R.active + 1);
             if (n >= 0) playLine(n); else { R.auto = false; updateBar(); }
           } else updateBar();
         });
-        S.audio.addEventListener('error', () => { R.playing = false; updateBar(); });
+        S.audio.addEventListener('error', () => { if (S.reader !== R) return; R.playing = false; updateBar(); });
       }
       return S.audio;
     }
@@ -1329,25 +1544,42 @@
       return -1;
     }
     function playLine(i) {
+      if (S.reader !== R || !R.lines[i]) return;
+      clearTimeout(R.scrollTimer);
+      R.scrollIntentUntil = 0;
+      clearTimeout(R._t);
       const item = audioMap.get(R.lines[i].id);
       R.active = i;
       markActive();
       const row = linesBox.children[i];
       if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      if (!item) { if (R.auto) { const n = nextWithAudio(i + 1); if (n >= 0) setTimeout(() => playLine(n), 260); } return; }
+      saveReading(i);
+      if (!item) {
+        if (S.audio) S.audio.pause();
+        R.loaded = -1;
+        R.playing = false;
+        const n = R.auto ? nextWithAudio(i + 1) : -1;
+        if (n >= 0) R._t = setTimeout(() => { if (R.auto) playLine(n); }, 260);
+        else R.auto = false;
+        updateBar();
+        return;
+      }
       const el = ensureAudio();
+      R.loaded = i;
       el.src = api.audioUrl(id, item.file);
       el.playbackRate = S.rate;
       el.currentTime = 0;
       R.playing = true;
-      el.play().catch(() => { R.playing = false; updateBar(); toast('这句音频打不开'); });
+      el.play().catch(() => {
+        if (S.reader !== R || R.loaded !== i) return;
+        R.playing = false; updateBar(); toast('这句音频打不开');
+      });
       updateBar();
-      api.progressSet(id, { line: i, mode: 'read' });
     }
     function togglePlay() {
       const el = S.audio;
       if (el && !el.paused) { el.pause(); R.playing = false; updateBar(); return; }
-      if (el && el.src && el.currentTime > 0 && el.currentTime < (el.duration || 0)) {
+      if (el && R.loaded === R.active && el.src && el.currentTime > 0 && el.currentTime < (el.duration || 0)) {
         el.play().catch(() => { /* noop */ });
         R.playing = true; updateBar(); return;
       }
@@ -1380,14 +1612,14 @@
         barTrack),
       h('div', { class: 'pb-group' },
         h('button', { class: 'ghost', onclick: () => { R.auto = true; updateBar(); playLine(0); } }, '从头播放'),
-        h('button', { class: 'ghost', title: '切换到演出模式', disabled: !(S.api.caps.media && entry.hasMedia !== false),
+        h('button', { class: 'ghost', title: '切换到演出模式', disabled: !((S.api.caps.media || S.api.caps.assets) && entry.hasMedia !== false),
           onclick: () => openStage(id) }, '演出')),
     );
 
     function updateBar() {
       const line = R.lines[R.active];
-      const spk = pickSpk(line, S.lang);
-      const text = pickText(line, S.lang);
+      const spk = pickSpk(line, activeLang);
+      const text = pickText(line, activeLang);
       barNow.innerHTML = '';
       barNow.append(h('b', {}, spk || '旁白'), text.length > 46 ? text.slice(0, 46) + '…' : text);
       barCount.textContent = `${R.active + 1} / ${R.lines.length}`;
@@ -1402,21 +1634,24 @@
 
     // ---- 语言切换
     langSel.addEventListener('change', (e) => {
-      S.lang = e.target.value;
-      if (S.compare === S.lang) S.compare = null;
-      cmpSel.value = S.compare || '';
+      S.lang = activeLang = e.target.value;
+      if (activeCompare === activeLang) S.compare = activeCompare = null;
+      cmpSel.replaceChildren(h('option', {value: ''}, '无对照'),
+        ...choices.filter(l => l.code !== activeLang).map(l => h('option', {value: l.code}, l.label)));
+      cmpSel.value = activeCompare || '';
       renderLines();
     });
     cmpSel.addEventListener('change', (e) => {
-      S.compare = e.target.value || null;
+      S.compare = activeCompare = e.target.value || null;
       renderLines();
     });
 
     // ---- 键盘
     R.onKey = (e) => {
       const t = e.target;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.closest('.reader-review'))) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'End' || e.key === 'PageDown') onScrollInput(e);
       if (e.key === ' ') { e.preventDefault(); togglePlay(); }
       else if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); selectLine(R.active + 1, { play: true }); }
       else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); selectLine(R.active - 1, { play: true }); }
@@ -1429,7 +1664,7 @@
     const saved = (S.progress.scenes || {})[id];
     const wantLine = opt.line != null && Number.isFinite(opt.line) ? opt.line
       : (saved && Number.isFinite(saved.line) ? saved.line : 0);
-    R.active = clamp(wantLine, 0, Math.max(0, lines.length - 1));
+    R.active = clamp(Math.trunc(wantLine), 0, Math.max(0, lines.length - 1));
     markActive();
     updateBar();
     if (R.active > 0) {
@@ -1439,8 +1674,9 @@
     // 章节树里的当前项滚到可见
     const cur = $('.rail-chap.is-cur', rail);
     if (cur) setTimeout(() => cur.scrollIntoView({ block: 'center' }), 30);
-    // 打开即记一次位置：只翻看不点也能记住读到哪
-    api.progressSet(id, { line: R.active, mode: 'read' });
+    window.addEventListener('scroll', onReaderScroll, { passive: true });
+    for (const type of scrollInputs) window.addEventListener(type, onScrollInput, { passive: true });
+    saveReading(R.active);
     attachPageRail({
       name: 'read',
       ariaLabel: '正文结构滑轨',
@@ -1449,46 +1685,40 @@
       marks: readerRailMarks,
     });
     document.title = `${entry.title} · 泰拉故事`;
+    if (opt.listen) {
+      const start = nextWithAudio(R.active);
+      if (start >= 0) { R.auto = true; playLine(start); }
+      else toast('从这里往后还没有配音，可以先阅读正文');
+    }
     return 'reader';
   }
 
   /* ==========================================================
      9. 立绘定位
      ========================================================== */
-  function parseActorId(id) {
-    const raw = String(id || '');
-    const hash = raw.indexOf('#');
-    if (hash < 0) return { group: raw, sub: '', v: '' };
-    const group = raw.slice(0, hash);
-    const rest = raw.slice(hash + 1);
-    const dollar = rest.indexOf('$');
-    if (dollar < 0) return { group, sub: rest, v: '' };
-    return { group, sub: rest.slice(0, dollar), v: rest.slice(dollar + 1) || '1' };
-  }
-
-  /** actor.json 条目 -> { body, face, rect, meta, candidates } */
+  // 与 charLink 和按章下载共用的约定。#N 是整个表的顺序，#N$G 是组内顺序。
   function actorPlan(actor, locator) {
-    const { group, sub, v } = parseActorId(actor && actor.id);
-    const meta = (locator || {})[group] || null;
+    const id = String(actor?.id || '').trim();
+    const [, group, alias, sub, v] = /^([^@#$]+)(?:@([a-z\d]+)|(?:#(\d+))?(?:\$(\d+))?)?$/i.exec(id) || ['', id];
+    const meta = locator?.[group] || locator?.[group.toLowerCase()] || null;
     let body = null, face = null, rect = null;
     if (meta) {
-      const arr = meta.array || [];
-      let entry = null;
-      if (sub) {
-        const want = [`${sub}$${v || '1'}`, `${sub}$1`, `${group}_${sub}`, `${sub}`];
-        entry = arr.find((a) => want.includes(a.name))
-          || arr.find((a) => String(a.name || '').startsWith(`${sub}$`))
-          || arr.find((a) => String(a.name || '').startsWith(`${group}_${sub}`))
-          || null;
+      const arr = Array.isArray(meta.array) ? meta.array : [];
+      let entry;
+      if (alias) {
+        entry = arr.find(a => String(a?.alias || '').toLowerCase() === alias.toLowerCase());
+      } else {
+        const groupItems = v ? arr.filter(a => String(a?.name || '').endsWith('$' + v)) : arr;
+        entry = groupItems[Number(sub || 1) - 1] || groupItems[0];
       }
-      if (!entry) entry = arr[0] || null;
-      const grp = (meta.groups || []).find((g) => g && g.mode === 'face_overlay' && g.base);
-      if (grp) {
-        body = `assets/avg/characters/${grp.base}.png`;
-        rect = grp.faceRect || null;
-        if (entry && entry.face) face = `assets/avg/characters/${entry.face}.png`;
-      } else if (entry && entry.image) {
+      entry ||= arr[0];
+      const grp = meta.groups?.[entry?.group ?? 0];
+      if (entry?.image) {
         body = `assets/avg/characters/${entry.image}.png`;
+      } else if (grp?.mode === 'face_overlay' && grp.base) {
+        body = `assets/avg/characters/${grp.base}.png`;
+        rect = grp.faceRect || grp.facerect || null;
+        if (entry?.face) face = `assets/avg/characters/${entry.face}.png`;
       }
     }
     const fromRes = relFromResource(actor && actor.resource);
@@ -1530,6 +1760,7 @@
       next();
     });
     imgCache.set(key, p);
+    p.then(result => { if (!result && imgCache.get(key) === p) imgCache.delete(key); });
     // 立绘单张 3MB，跨章缓存别无限长；超了就整体清空，浏览器 HTTP 缓存还在
     if (imgCache.size > 140) {
       imgCache.clear();
@@ -1736,6 +1967,7 @@
       this.lang = 'zh';
       this.locator = {};
       this.chars = new Map();
+      this.actorRequests = new Map();
       this.items = new Map();
       this.focus = null;
       this.bgCur = 0;
@@ -2009,6 +2241,7 @@
       this.stage.classList.add('instant');
       for (const [, rec] of this.chars) rec.el.remove();
       this.chars.clear();
+      this.actorRequests.clear();
       this.items.clear();
       this.extraLayer.innerHTML = '';
       this.mosaicLayer.innerHTML = '';
@@ -2109,29 +2342,35 @@
     async setActor(rawSlot, actor) {
       if (!actor) return;
       const slot = String(rawSlot);
+      const ticket = {};
+      this.actorRequests.set(slot, ticket);
+      const current = () => !this.dead && this.actorRequests.get(slot) === ticket;
       const plan = actorPlan(actor, this.locator);
       const prev = this.chars.get(slot);
-      // 同一身体、只换表情 -> 只交叉淡入脸
-      if (prev && prev.body === plan.body && prev.el.isConnected) {
-        if (plan.face && prev.face !== plan.face) {
-          const fgot = await this.track(loadImage([api.assetUrl(plan.face)]));
-          if (fgot && prev.faceEl) {
-            if (!this.instantMode) {
-              prev.faceEl.style.opacity = '0';
-              await this.sleep(120);
-            }
-            prev.faceEl.src = fgot.url;
-            prev.faceEl.style.opacity = '1';
-            prev.face = plan.face;
-          }
+      // 同一身体只换脸。缺图时恢复底图，迟到的请求不能覆盖新台词。
+      const showFace = async rec => {
+        if (!rec.faceEl || rec.face === plan.face) return;
+        const loaded = plan.face && await this.track(loadImage([api.assetUrl(plan.face)]));
+        if (!current()) return;
+        if (rec.face) {
+          rec.faceEl.style.opacity = '0';
+          rec.faceEl.removeAttribute('src');
+          rec.face = null;
+          if (!this.instantMode && loaded) await this.sleep(120);
         }
-        if (plan.meta) { prev.meta = plan.meta; }
-        this.applyFocus(this.focus);
+        if (!current() || !loaded) return;
+        rec.faceEl.src = loaded.url;
+        rec.faceEl.style.opacity = '1';
+        rec.face = plan.face;
+      };
+      if (prev && plan.body && prev.body === plan.body && prev.el.isConnected) {
+        await showFace(prev);
+        if (current()) this.applyFocus(this.focus);
         return;
       }
       const cands = actorCandidates(plan);
       const got = await this.track(loadImage(cands));
-      if (!got || this.dead) return;
+      if (!got || !current()) return;
       const img = got.img;
       const meta = plan.meta || {};
       const size = meta.size || { x: 1150, y: 1150 };
@@ -2155,7 +2394,7 @@
       const bodyEl = h('img', { class: 'body', src: got.url, alt: '' });
       el.appendChild(bodyEl);
       let faceEl = null;
-      if (plan.face && plan.rect) {
+      if (plan.rect) {
         faceEl = h('img', { class: 'face', alt: '' });
         faceEl.style.left = plan.rect.x * k + 'px';
         faceEl.style.top = plan.rect.y * k + 'px';
@@ -2166,11 +2405,9 @@
       }
       if (prev) this.dropActor(prev, true, false);
       this.charsLayer.appendChild(el);
-      this.chars.set(slot, { el, body: plan.body, face: plan.face, faceEl, meta: plan.meta });
-      if (plan.face && faceEl) {
-        const fgot = await this.track(loadImage([api.assetUrl(plan.face)]));
-        if (fgot) { faceEl.src = fgot.url; faceEl.style.opacity = '1'; }
-      }
+      const rec = { el, body: plan.body, face: null, faceEl, meta: plan.meta };
+      this.chars.set(slot, rec);
+      await showFace(rec);
       // 进场：下一帧去掉 .enter；后台标签页 rAF 会被暂停，再兜一个定时器
       requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove('enter')));
       setTimeout(() => el.classList.remove('enter'), 90);
@@ -2187,6 +2424,7 @@
 
     removeActor(rawSlot, animate) {
       const slot = String(rawSlot);
+      this.actorRequests.delete(slot);
       const rec = this.chars.get(slot);
       if (!rec) return;
       this.chars.delete(slot);
@@ -2198,6 +2436,7 @@
        数据里表现为 slot/actors cue 的 actors 为空且 slot 为 null —— 不处理的话
        换幕之后上一幕的人物会一直留在画面上。 */
     clearActors(animate) {
+      this.actorRequests.clear();
       if (!this.chars.size) return;
       for (const [slot, rec] of [...this.chars]) {
         this.chars.delete(slot);
@@ -2678,7 +2917,7 @@
       if (!P.saveTimer) {
         P.saveTimer = setTimeout(() => {
           P.saveTimer = null;
-          api.progressSet(id, { cue: Math.max(0, P.idx - 1), mode: 'play' });
+          remember(id, { cue: Math.max(0, P.idx - 1), mode: 'play' });
         }, 900);
       }
     };

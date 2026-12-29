@@ -25,6 +25,7 @@ const { URL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
 const DATA = path.join(ROOT, 'data');
+const { findPortrait } = require('./portrait-assets');
 const LIB = path.join(DATA, 'library');
 const WEB = path.join(ROOT, 'web');
 const CDN = 'https://torappu.prts.wiki';
@@ -44,40 +45,12 @@ const exists = (p) => { try { return fs.statSync(p).isFile(); } catch { return f
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 
 /* ---------------------------------------------------------------- 索引 */
-let idx = { media: null, scenes: null, audio: null };
-
-function mediaIndex() {
-  if (idx.media) return idx.media;
-  const dir = path.join(LIB, 'media');
-  const map = new Map();
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { /* 未镜像 */ }
-  for (const f of names) {
-    if (!f.endsWith('.json')) continue;
-    const stem = f.slice(0, -5);
-    const cut = stem.lastIndexOf('.');
-    map.set(cut > 0 ? stem.slice(0, cut) : stem, path.join(dir, f));
-  }
-  idx.media = map;
-  return map;
-}
-function sceneIds() {
-  if (idx.scenes) return idx.scenes;
-  let names = [];
-  try { names = fs.readdirSync(path.join(LIB, 'scene')); } catch { /* noop */ }
-  idx.scenes = new Set(names.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)));
-  return idx.scenes;
-}
-function audioIds() {
-  if (idx.audio) return idx.audio;
-  const dir = path.join(DATA, 'audio');
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { /* noop */ }
-  const set = new Set();
-  for (const d of names) if (exists(path.join(dir, d, 'index.json'))) set.add(d);
-  idx.audio = set;
-  return set;
-}
+const libraryIndex = require('./library-index');
+let files;
+function mediaIndex() { return (files ||= libraryIndex.snapshot(DATA)).media; }
+function sceneIds() { return (files ||= libraryIndex.snapshot(DATA)).scenes; }
+const audioIndex = require('./audio-index');
+function audioIds() { return audioIndex.snapshot(DATA); }
 
 function catalog() {
   const raw = readJson(path.join(LIB, 'catalog.json'));
@@ -86,15 +59,17 @@ function catalog() {
     id: e.id,
     title: e.title_zh || e.id,
     chapter: e.chapterTitle || '',
+    chapterEn: e.chapterTitle_en || '',
     category: e.categoryTitle || '',
     groupId: e.groupId || '',
     tag: e.tag || '',
     seq: e.sequencePosition,
     total: e.sequenceTotal,
     langs: e.availableLanguages || ['zh'],
-    hasMedia: media.has(e.id),
+    hasMedia: media.has(e.id) && !e.id.startsWith('is_'),
     hasScene: scenes.has(e.id),
     hasAudio: audio.has(e.id),
+    audioStatus: audio.get(e.id) || null,
   }));
 }
 
@@ -156,6 +131,8 @@ function assetCandidates(rel) {
 }
 
 function findLocal(rel) {
+  const portrait = findPortrait(ROOT, rel);
+  if (portrait !== undefined) return portrait;
   if (/\.(prefab|mat|asset|anim|controller|shader)$/i.test(rel)) return null;
   const idx = assetIndex();
   for (const form of relForms(rel)) {
@@ -243,6 +220,7 @@ async function handleApi(req, res, url) {
   const p = url.pathname;
 
   if (p === '/api/boot') {
+    files = libraryIndex.snapshot(DATA);
     const cat = catalog();
     return sendJson(res, {
       mode: 'dev-server',
@@ -252,8 +230,8 @@ async function handleApi(req, res, url) {
       stats: {
         chapters: cat.length,
         scenes: sceneIds().size,
-        media: mediaIndex().size,
-        dubbed: audioIds().size,
+        media: cat.filter((e) => e.hasMedia).length,
+        dubbed: cat.filter(e => e.hasAudio).length,
         assets: assetIndex().count,
       },
       catalog: cat,
@@ -286,8 +264,7 @@ async function handleApi(req, res, url) {
     const f = path.join(LIB, 'scene', `${id}.json`);
     if (!exists(f)) return sendJson(res, { ok: false, error: '章节未镜像' }, 404);
     const scene = readJson(f);
-    const audioPath = path.join(DATA, 'audio', id, 'index.json');
-    const audio = exists(audioPath) ? readJson(audioPath) : null;
+    const audio = audioIndex.read(path.join(DATA, 'audio', id));
     return sendJson(res, { ok: true, id, entry: null, lines: scene.lines || [], audio });
   }
 
@@ -315,7 +292,13 @@ async function handleApi(req, res, url) {
     const file = decodeURIComponent(m[2]);
     const f = path.resolve(path.join(DATA, 'audio', sceneId), file);
     if (!f.startsWith(path.resolve(path.join(DATA, 'audio', sceneId))) || !exists(f)) return notFound(res, '没有这段音频');
-    return sendFile(res, f, 'public, max-age=86400');
+    if (file === 'index.json') {
+      const index = audioIndex.read(path.dirname(f));
+      if (!index) return notFound(res, '配音索引不可用');
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, index);
+    }
+    return sendFile(res, f, 'no-cache');
   }
 
   // 演出宿主页要的数据（sim-data.json / library/scene/<id>.json / story/<asset>.txt）
@@ -332,6 +315,7 @@ async function handleApi(req, res, url) {
     const rel = decodeURIComponent(m[1]);
     const local = findLocal(rel);
     if (local) return sendFile(res, local, 'public, max-age=86400');
+    if (url.searchParams.get('local') === '1') return notFound(res, '未下载');
     const got = await fetchCdn(rel);
     if (!got) return notFound(res, '资源缺失: ' + rel);
     res.writeHead(200, { 'Content-Type': got.type, 'Content-Length': got.buf.length, 'Cache-Control': 'public, max-age=86400' });

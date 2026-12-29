@@ -211,7 +211,7 @@ def run_api(python: str, base_url: str, env: dict) -> dict:
 
 
 def run_static(python: str, env: dict) -> dict:
-    return run_process("static", [python, "-m", "unittest", "tests.test_static", "-v"], env, SUITE_TIMEOUT["static"])
+    return run_process("static", [python, "-m", "unittest", "tests.test_static", "tests.test_face_download", "tests.test_portrait_assets", "tests.test_pack_content", "tests.test_setup_offline", "tests.test_runtime_install", "tests.test_catalog_fallback", "tests.test_story_fallback", "tests.test_catalog_updates", "-v"], env, SUITE_TIMEOUT["static"])
 
 
 def run_ui(base_url: str, env: dict, keep: bool) -> dict:
@@ -439,6 +439,7 @@ def main() -> int:
             backend_pid = backend.proc.pid if backend.proc else None
             backend.wait_search_ready()
             base_url = backend.base_url
+            env["TS_PINYIN_INDEX"] = str(DATA / "pinyin_index.json.gz")
             log(f"后端   ：就绪 {base_url}（pid {backend_pid}）")
         else:
             base_url = ""

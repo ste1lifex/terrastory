@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -22,11 +23,12 @@ LANG_LABEL = {"zh": "简体中文", "tw": "繁體中文", "en": "English", "ja":
 _SPEAKABLE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 # 目录分类展示顺序
-CATEGORY_ORDER = ["主线剧情", "活动剧情", "故事集", "干员密录", "干员档案", "干员模组"]
+CATEGORY_ORDER = ["主线剧情", "活动剧情", "故事集", "集成战略", "干员密录", "干员档案", "干员模组"]
 CATEGORY_KEY = {
     "主线剧情": "main",
     "活动剧情": "event",
     "故事集": "collection",
+    "集成战略": "roguelike",
     "干员密录": "operator",
     "干员档案": "profile",
     "干员模组": "module",
@@ -34,38 +36,208 @@ CATEGORY_KEY = {
 
 
 # ---------------------------------------------------------------- 目录
-@lru_cache(maxsize=1)
-def _catalog_raw() -> list[dict]:
-    p = config.LIBRARY / "catalog.json"
-    if not p.is_file():
-        raise FileNotFoundError(f"缺少 {p}，先跑 pipeline/fetch_library.py --what catalog")
-    return json.loads(p.read_text(encoding="utf-8"))
+def parse_catalog(raw: bytes) -> list[dict]:
+    """启动、检查及覆盖已有目录时，共用与下载器一致的章节编号约束。"""
+    rows = json.loads(raw)
+    if not isinstance(rows, list):
+        raise ValueError("本地剧情目录格式错误")
+    seen = set()
+    for row in rows:
+        sid = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid) or sid in seen:
+            raise ValueError("本地剧情目录的章节编号无效或重复")
+        seen.add(sid)
+    return rows
+
+
+def _catalog_version() -> tuple[Path, int, int, int]:
+    """分片下载器原子替换目录后，已启动的服务也能读到新版本。"""
+    path = config.LIBRARY / "catalog.json"
+    st = path.stat()
+    return path, st.st_mtime_ns, st.st_size, st.st_ino
 
 
 @lru_cache(maxsize=1)
-def _media_ids() -> frozenset[str]:
-    """有演出数据（data/library/media/<id>.<hash>.json）的章节 id 集合。
+def _catalog_raw(version: tuple) -> list[dict]:
+    return parse_catalog(version[0].read_bytes())
 
-    目录里有 3003 条、实际镜像的演出数据 2000+ 条，逐条 glob 太慢；
-    文件名形如 ``<sceneId>.<sha1>.json``，去掉最后一段就是 id。
-    """
+
+def catalog_rows() -> list[dict]:
+    return _catalog_raw(_catalog_version())
+
+
+def has_catalog() -> bool:
     try:
-        names = [p.name for p in config.MEDIA.glob("*.json")]
-    except OSError:
-        return frozenset()
-    out = set()
-    for name in names:
-        stem = name[:-5]
-        out.add(stem.rsplit(".", 1)[0] if "." in stem else stem)
-    return frozenset(out)
+        return bool(catalog_rows())
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def chapter_files(root: Path | None = None) -> dict:
+    """下载器的可选校验记录。旧镜像没有记录，损坏的记录也不阻断旧版阅读。"""
+    path = (root or config.LIBRARY) / "_chapter_files.json"
+    try:
+        st = path.stat()
+        return _read_chapter_files(path, st.st_mtime_ns, st.st_size, st.st_ino)
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 @lru_cache(maxsize=1)
+def _read_chapter_files(path: Path, stamp: int, size: int, ino: int) -> dict:
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict):
+        return {}
+    return {sid: row for sid, row in data.items() if isinstance(row, dict)
+            and type(row.get("size", 1)) is int and row.get("size", 1) >= 0
+            and type(row.get("mediaSize", 0)) is int and row.get("mediaSize", 0) >= 0
+            and isinstance(row.get("script", ""), str)}
+
+
+def scene_sizes() -> dict[str, int]:
+    """启动只读目录项的大小；显式下载或修复时才核验分片内容。"""
+    records = chapter_files()
+    files = {}
+    try:
+        with os.scandir(config.SCENE) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                sid = entry.name[:-5]
+                expected = records.get(sid, {}).get("size", st.st_size)
+                if stat.S_ISREG(st.st_mode) and st.st_size and st.st_size == expected:
+                    files[sid] = st.st_size
+    except OSError:
+        pass
+    return files
+
+
+def _available(path: Path, size: int | None = None) -> bool:
+    try:
+        st = path.stat()
+        return stat.S_ISREG(st.st_mode) and st.st_size > 0 and (size is None or st.st_size == size)
+    except OSError:
+        return False
+
+
+def _media_ready(path: Path, record: dict, sim: bool) -> bool:
+    if record.get("media") != path.name:
+        return _available(path)  # 不因升级遮掉无记录的旧演出。
+    if record.get("pending") or not _available(path, record.get("mediaSize")):
+        return False
+    if not path.name.startswith("ak_"):
+        return True
+    # 全量下载先拿到媒体分片，再写剧本和演出索引。中途停止时保留可读正文。
+    script = record.get("script")
+    if not sim or not script:
+        return sim
+    if not re.fullmatch(r"(?:activities|obt)/[\w-]+(?:/[\w-]+)*", script):
+        return False
+    return _available(config.DATA / "story" / (script + ".txt"))
+
+
+def has_unfinished_media(*, allow_pending: bool = False) -> bool:
+    """批量下载只完成了媒体分片或尚未生成模拟器索引时，不能跳过补齐步骤。"""
+    records = chapter_files()
+    if not records:
+        return False
+    sim = _available(config.DATA / "sim" / "sim-data.json")
+    return any(not sim or not row.get("mediaSize") or (row.get("pending") and not allow_pending)
+               for sid, row in records.items() if sid.startswith("ak_") and row.get("media"))
+
+
+@lru_cache(maxsize=1)
+def playable_media_ids() -> frozenset[str]:
+    """每个演出只计一次，is_* 是阅读用静态插图。"""
+    records = chapter_files()
+    sim = _available(config.DATA / "sim" / "sim-data.json")
+    playable = set()
+    for path in config.MEDIA.glob("*.json"):
+        sid = path.stem.rsplit(".", 1)[0]
+        if not sid.startswith("is_") and _media_ready(path, records.get(sid, {}), sim):
+            playable.add(sid)
+    return frozenset(playable)
+
+
+def read_audio(folder: Path) -> dict | None:
+    """只暴露能播放的索引行。老索引不知道全章句数，不能由行数推断已配齐。"""
+    try:
+        data = json.loads((folder / "index.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return None
+    keys = data.get("expectedKeys")
+    expected = set(keys) if isinstance(keys, list) and all(isinstance(k, str) for k in keys) else None
+    rows = {}
+    for item in data["items"]:
+        if not isinstance(item, dict):
+            continue
+        key, name = item.get("key"), item.get("file")
+        if not isinstance(key, str) or not key or (expected is not None and key not in expected):
+            continue
+        if not isinstance(name, str) or not re.fullmatch(r"[^/:\\]+\.wav", name):
+            continue
+        try:
+            info = (folder / name).stat()
+            if stat.S_ISREG(info.st_mode) and info.st_size > 1000:
+                rows[key] = item
+        except (OSError, ValueError):
+            continue
+    data["items"] = list(rows.values())
+    data["totalDur"] = round(sum(r["dur"] for r in rows.values() if isinstance(r.get("dur"), (int, float))), 3)
+    data["expectedTotal"] = len(expected) if expected is not None else None
+    return data
+
+
+def audio_status(folder: Path) -> dict:
+    data = read_audio(folder)
+    return {"count": len(data["items"]) if data else 0, "total": data and data["expectedTotal"]}
+
+
+@lru_cache(maxsize=512)
+def _cached_audio_status(folder: Path, folder_stamp: int, index_stamp: int, size: int) -> dict:
+    return audio_status(folder)
+
+
+def audio_snapshot() -> dict:
+    """按录音目录和索引的时间戳刷新，避免搜索时反复解析全部台词。"""
+    result = {}
+    for path in config.AUDIO.glob("*/index.json"):
+        try:
+            st = path.stat()
+            status = _cached_audio_status(path.parent, path.parent.stat().st_mtime_ns, st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+        if status["count"]:
+            result[path.parent.name] = status
+    return result
+
+
+def invalidate_library() -> None:
+    """外部下载任务已发布新版本，让常驻后端重新读目录、正文和音色。"""
+    for cached in (_catalog_raw, _entry_index, _read_chapter_files, playable_media_ids, scene, media, char_names,
+                   name_map, name_to_char, _number_index, voice_aliases, npc_fallback_voice,
+                   _voice_id_set, voice_labels, voice_catalog):
+        cached.cache_clear()
+
+
 def catalog() -> dict[str, Any]:
     """分类 -> 剧情组 -> 章节 的树。"""
+    from .catalog_updates import publication_times
+
     buckets: dict[str, dict[str, list[dict]]] = {}
-    media_ids = _media_ids()
-    for e in _catalog_raw():
+    media_ids = playable_media_ids()
+    audio = audio_snapshot()
+    scenes = scene_sizes()
+    rows = catalog_rows()
+    published = publication_times(rows)
+    positions = {row["id"]: i for i, row in enumerate(rows)}
+    for e in rows:
         cat = e.get("categoryTitle") or "其他"
         gid = e.get("groupId") or e["id"]
         buckets.setdefault(cat, {}).setdefault(gid, []).append(e)
@@ -81,6 +253,7 @@ def catalog() -> dict[str, Any]:
             groups.append(
                 {
                     "id": gid,
+                    "publishedAt": published.get(gid, 0),
                     "title": head.get("chapterTitle") or head.get("title_zh") or gid,
                     "titles": {
                         lg: head.get(f"chapterTitle_{lg}") or head.get("chapterTitle")
@@ -89,6 +262,7 @@ def catalog() -> dict[str, Any]:
                     "chapters": [
                         {
                             "id": c["id"],
+                            "catalogOrder": positions[c["id"]],
                             "title": c.get("title_zh") or c["id"],
                             "titles": {
                                 lg: c.get(f"title_{lg}") or c.get("title_zh") or c["id"]
@@ -100,11 +274,12 @@ def catalog() -> dict[str, Any]:
                             "langs": c.get("availableLanguages") or ["zh"],
                             "operatorId": c.get("operatorId"),
                             # 生成页只列已镜像章节，搜索页筛选「有配音」也用它
-                            "hasScene": (config.SCENE / f"{c['id']}.json").is_file(),
+                            "hasScene": c["id"] in scenes,
                             # 演出页（#/play）只列有演出数据的章节；缺了这个字段，
                             # 纯 uvicorn / 浏览器模式拿不到 hasMedia，演出页就是空的
-                            "hasMedia": c["id"] in media_ids,
-                            "hasAudio": (config.AUDIO / c["id"] / "index.json").is_file(),
+                            "hasMedia": c["id"] in media_ids and c["id"] in scenes,
+                            "hasAudio": c["id"] in audio,
+                            "audioStatus": audio.get(c["id"]),
                         }
                         for c in chapters
                     ],
@@ -115,18 +290,18 @@ def catalog() -> dict[str, Any]:
 
     return {
         "categories": cats,
-        "chapter_count": len(_catalog_raw()),
+        "chapter_count": len(rows),
         "languages": [{"code": k, "label": v} for k, v in LANG_LABEL.items()],
     }
 
 
 @lru_cache(maxsize=1)
-def _entry_index() -> dict[str, dict]:
-    return {e["id"]: e for e in _catalog_raw()}
+def _entry_index(version: tuple) -> dict[str, dict]:
+    return {row["id"]: row for row in _catalog_raw(version)}
 
 
 def entry(scene_id: str) -> dict | None:
-    return _entry_index().get(scene_id)
+    return _entry_index(_catalog_version()).get(scene_id)
 
 
 # ---------------------------------------------------------------- 章节
@@ -139,8 +314,10 @@ def scene(scene_id: str) -> dict:
 
 
 def media_path(scene_id: str) -> Path | None:
-    hits = sorted(config.MEDIA.glob(f"{scene_id}.*.json"))
-    return hits[0] if hits else None
+    record = chapter_files().get(scene_id, {})
+    sim = _available(config.DATA / "sim" / "sim-data.json")
+    return next((p for p in sorted(config.MEDIA.glob(f"{scene_id}.*.json"))
+                 if _media_ready(p, record, sim)), None)
 
 
 @lru_cache(maxsize=64)
@@ -173,7 +350,10 @@ def strip_rich(text):
     「…六号实验室」和「1102年1月18日」粘成一句。
     只用于展示 / 朗读，不动 data/library/ 的原始镜像。
     """
-    if not isinstance(text, str) or "<" not in text:
+    if not isinstance(text, str):
+        return text
+    text = text.replace("\\n", "\n")
+    if "<" not in text:
         return text
     t = _RICH_P.sub("\n", text)      # 段落起点 → 换行（先处理，别被 _TAG_RE 吃掉）
     t = _RICH_END.sub("", t)         # <p=N>…</> 的空闭合
@@ -607,7 +787,7 @@ def _pick_npc_voice(name: str) -> str:
         if pool is NPC_MIXED or vid in pool:
             return vid
     vid = fresh_npc_voice(name)
-    if vid != npc_cast().get(name):
+    if vid != npc_cast().get(name) and (config.VOICES / f"{vid}.wav").is_file():
         npc_cast_update({name: vid})
     return vid
 
@@ -652,13 +832,43 @@ def voice_for(line: dict) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------- 配音计划
+def _screen_cast(rows):
+    '''隐藏日志的姓名贴纸只作标签。紧随其后的字幕继承姓名，保留原有剧本行号。'''
+    sources = {}
+    speaker = ""
+    for idx, row in enumerate(rows):
+        if row.get("type") != "screen":
+            speaker = ""
+            yield idx, row
+            continue
+        source = row.get("source") or {}
+        asset, pos = source.get("asset"), source.get("sourceIndex")
+        if asset and isinstance(pos, int) and pos >= 0:
+            if asset not in sources:
+                root = (config.DATA / "story").resolve()
+                path = (root / (asset + ".txt")).resolve()
+                try:
+                    sources[asset] = (path.read_text("utf-8-sig").splitlines()
+                                      if path.is_relative_to(root) else [])
+                except (OSError, UnicodeError):
+                    sources[asset] = []
+            lines = sources[asset]
+            if pos < len(lines) and re.search(r'\bhidelog\s*=\s*"?true', lines[pos], re.I):
+                speaker = (row.get("zh") or "").strip()
+                continue
+        if speaker and not row.get("spk_zh"):
+            row = {**row, "spk_zh": speaker, "spk": speaker}
+        speaker = ""
+        yield idx, row
+
+
 def build_cast(scene_id: str, lang: str = "zh") -> dict:
     """把一章拆成可逐句配音的任务清单。"""
     e = entry(scene_id) or {}
     items: list[dict] = []
-    for idx, line in enumerate(playback_lines(scene_id)):
+    for idx, line in _screen_cast(playback_lines(scene_id)):
         t = line.get("type")
-        if t in ("dialogue", "screen"):
+        if t in ("dialogue", "screen", "prose"):
             # strip_rich 会把 <p=N> 分段变成换行；合成只关心措辞，压成空格
             # （tn.normalize 对换行也只是一律当空白，这里顺手统一）
             text = strip_rich(line_text(line, lang)).replace("\n", " ").strip()

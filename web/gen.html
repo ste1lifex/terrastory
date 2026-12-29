@@ -21,8 +21,9 @@
       <a href="index.html">目录</a>
       <a href="index.html#/read">文本</a>
       <a href="index.html#/play">演出</a>
-      <a href="gen.html" class="is-active" data-page="gen">生成</a>
+      <a href="gen.html" class="is-active" aria-current="page" data-page="gen">生成</a>
       <a href="search.html" data-page="search">搜索</a>
+      <a href="setup.html?from=library" id="navSetup" data-page="setup">下载管理</a>
     </nav>
     <div class="nav-side">
       <span id="navStat" class="nav-stat"></span>
@@ -41,13 +42,13 @@
         </div>
         <div class="side-stat" id="chapStat">正在读取目录…</div>
       </div>
+      <a id="dubSetup" class="dub-link" hidden href="setup.html?plan=dub">安装本地配音组件　→</a>
       <div class="side-scroll" id="chapList"></div>
     </aside>
 
     <section class="page-main" id="mainPane">
       <div class="page-empty" id="empty">
-        <div class="big">CAST</div>
-        <div>从左侧选择一章，配置每个角色的音色，然后开始生成。</div>
+        <div>正在读取本地章节…</div>
       </div>
       <div id="panel" hidden></div>
     </section>
@@ -55,6 +56,7 @@
 
   <div id="toast" class="toast" hidden></div>
 
+  <script src="navigation.js"></script>
   <script src="gen.js"></script>
 </body>
 </html>

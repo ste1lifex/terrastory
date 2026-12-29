@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from terrastory import config, library, tn  # noqa: E402
+from terrastory import config, library, tn, voice_quality  # noqa: E402
 
 
 # ---------------------------------------------------------------- GLM 载入
@@ -125,6 +125,11 @@ def safe_name(key: str) -> str:
     return key.replace(":", "_").replace("/", "_").replace("\\", "_")
 
 
+def retained_rows(old, expected, *, force, limit):
+    """只有整章重做可以清掉剧本中已不存在的行。限量试配必须保留范围外的索引。"""
+    return [row for key, row in old.items() if not force or limit or key in expected]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scene-id", required=True)
@@ -177,12 +182,13 @@ def main() -> None:
         )
 
     items = cast["items"]
-    if args.limit:
+    expected = {it["key"] for it in items}
+    if args.limit > 0:
         items = items[: args.limit]
 
     idx_path = out_dir / "index.json"
     old = {}
-    if idx_path.is_file() and not args.force:
+    if idx_path.is_file():
         try:
             old = {it["key"]: it for it in json.loads(idx_path.read_text("utf-8"))["items"]}
         except Exception:  # noqa: BLE001
@@ -201,7 +207,8 @@ def main() -> None:
                 continue
             try:
                 d, _sr = _sf.read(str(f), dtype="float32")
-                dur = float(len(d)) / config.SAMPLE_RATE
+                voice_quality.check(d, _sr)
+                dur = float(len(d)) / _sr
             except Exception:  # noqa: BLE001 - 坏文件不认领，下一轮重生成
                 continue
             if dur <= 0.05:
@@ -215,17 +222,13 @@ def main() -> None:
         if adopted:
             print(f"[resume] 认领了 {adopted} 句上轮已生成但没写进 index 的音频", flush=True)
 
+    stale_keys = set()
     if args.restale and old:
-        stale = 0
         for it in items:
             prev = old.get(it["key"])
-            if prev and prev.get("tn") and prev["tn"] != tn.normalize(it["text"]):
-                f = out_dir / f"{safe_name(it['key'])}.wav"
-                if f.is_file():
-                    f.unlink()
-                old.pop(it["key"], None)
-                stale += 1
-        print(f"[restale] TN 变化需重做 {stale} 句", flush=True)
+            if prev and (prev.get("text") != it["text"] or prev.get("tn") != tn.normalize(it["text"])):
+                stale_keys.add(it["key"])
+        print(f"[restale] TN 变化需重做 {len(stale_keys)} 句", flush=True)
 
     targets: set[str] | None = None
     hit_speakers: set[str] = set()
@@ -253,7 +256,16 @@ def main() -> None:
     todo = []
     for it in items:
         f = out_dir / f"{safe_name(it['key'])}.wav"
-        done = f.is_file() and f.stat().st_size > 1000 and it["key"] in old
+        done = f.is_file() and f.stat().st_size > 1000 and it["key"] in old and it["key"] not in stale_keys
+        if done and (targets is None or it["key"] in targets):
+            try:
+                samples, rate = _sf.read(str(f), dtype="float32")
+                voice_quality.check(samples, rate)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"[repair] {it['key']} 需补录：{exc}", flush=True)
+                done = False
+                if not args.force and old[it["key"]].get("voice"):
+                    it = {**it, "voice": old[it["key"]]["voice"]}
         if targets is not None:
             if it["key"] not in targets:      # 不在命中范围：一个字都不动
                 continue
@@ -281,23 +293,7 @@ def main() -> None:
         f"音色 {cast['voices']} / {cast['chars']} 字",
         flush=True,
     )
-    if not todo:
-        print("[done] 无需生成", flush=True)
-        return
-
-    import soundfile as sf  # noqa: PLC0415
-    import torch  # noqa: PLC0415
-
-    t0 = time.time()
-    from terrastory import audio_compat  # noqa: PLC0415
-
-    audio_compat.install()          # torchaudio 读写改走 soundfile（免 torchcodec/FFmpeg）
-    gi, seed_util, frontend, text_frontend, llm, token2wav = load_glm()
-    device = gi.DEVICE
-    print(f"[glm] ready {time.time()-t0:.1f}s on {device}", flush=True)
-
-    bank = VoiceBank(gi, frontend, text_frontend)
-    rows = list(old.values())
+    rows = retained_rows(old, expected, force=args.force, limit=args.limit)
     seen = {r["key"] for r in rows}
     gen_s = audio_s = 0.0
 
@@ -311,6 +307,7 @@ def main() -> None:
             "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "sampleRate": config.SAMPLE_RATE,
             "engine": "GLM-TTS base (single-chunk)",
+            "expectedKeys": sorted(expected),
             "items": rs,
             "totalDur": round(sum(r["dur"] for r in rs), 3),
             "warmRtf": round(gen_s / audio_s, 3) if audio_s else None,
@@ -318,19 +315,41 @@ def main() -> None:
 
     def flush_index() -> None:
         try:
-            idx_path.write_text(
-                json.dumps(build_idx(), ensure_ascii=False, indent=1), encoding="utf-8")
+            pending = idx_path.with_suffix(".json.tmp")
+            pending.write_text(json.dumps(build_idx(), ensure_ascii=False, indent=1), encoding="utf-8")
+            pending.replace(idx_path)
         except Exception as exc:  # noqa: BLE001 - 写索引失败不该中断生成
             print(f"[warn] 写 index.json 失败：{exc}", flush=True)
 
+    if not todo:
+        if adopted:
+            flush_index()
+        print("[done] 无需生成", flush=True)
+        return
+
+    import soundfile as sf  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+    from terrastory import audio_compat  # noqa: PLC0415
+
+    t0 = time.time()
+    audio_compat.install()
+    gi, seed_util, frontend, text_frontend, llm, token2wav = load_glm()
+    device = gi.DEVICE
+    print(f"[glm] ready {time.time()-t0:.1f}s on {device}", flush=True)
+    bank = VoiceBank(gi, frontend, text_frontend)
+    failed = []
     for n, it in enumerate(todo, 1):
         vt = time.time()
         b = bank.get(it["voice"])
         speak = tn.normalize(it["text"])
-        seed_util.set_seed(args.seed)
+        def take(prompt, seed):
+            seed_util.set_seed(seed)
+            return synth(gi, frontend, text_frontend, llm, token2wav, b, prompt, seed, device)
+
         try:
-            a = synth(gi, frontend, text_frontend, llm, token2wav, b, speak, args.seed, device)
+            a = voice_quality.generate_checked(take, speak, args.seed, config.SAMPLE_RATE)
         except Exception as e:  # noqa: BLE001
+            failed.append(it["key"])
             print(f"  !! {it['key']} 合成失败: {e}", flush=True)
             continue
         f = out_dir / f"{safe_name(it['key'])}.wav"
@@ -362,20 +381,12 @@ def main() -> None:
             flush=True,
         )
 
-    rows.sort(key=lambda r: r["i"])
-    idx = {
-        "sceneId": args.scene_id,
-        "lang": args.lang,
-        "title": cast["title"],
-        "chapter": cast["chapter"],
-        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "sampleRate": config.SAMPLE_RATE,
-        "engine": "GLM-TTS base (single-chunk)",
-        "items": rows,
-        "totalDur": round(sum(r["dur"] for r in rows), 3),
-        "warmRtf": round(gen_s / audio_s, 3) if audio_s else None,
-    }
-    idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
+    idx = build_idx()
+    pending_index = idx_path.with_suffix(".json.tmp")
+    pending_index.write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
+    pending_index.replace(idx_path)
+    if failed:
+        raise SystemExit(f"有 {len(failed)} 句合成失败，未覆盖原 WAV：{failed[:8]}")
     print(
         f"[done] {len(rows)} 句 / {idx['totalDur']:.1f}s 音频 / "
         f"耗时 {time.time()-t0:.0f}s / RTF {idx['warmRtf']}",

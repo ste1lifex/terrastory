@@ -4,6 +4,19 @@
 背景是 v0.1.0 的 `web/gen.js` 里 `box is not defined` —— 只 curl 了 API、
 没在浏览器里打开过生成页，整页 `ReferenceError`。这套测试专门堵这类洞。
 
+## 离线回归
+
+`python -m unittest tests.test_setup_offline -v` 在 `tests/_artifacts/` 里的独立测试树使用固定响应，验证目录、单章正文、全库正文、索引构建、续传和演出缺件处理。此测试不访问外网或真实素材库。
+
+`python -m unittest tests.test_reader_offline -v` 使用 Playwright 和本机 Chrome、Edge 或 Chromium 测试首次选章、后台索引、素材修复、跨章连播、续读、收藏和无配音入口。阅读进度用例还覆盖临时回看、在阅读与演出之间切换、滚动到页底，以及未读台词、人物、插画和配乐的隐藏范围。测试加载本地 `web/`，用内存中的章节和模拟音频事件，关闭 GPU 加速，无需启动后端或准备剧情库。缺少浏览器或 Playwright 时会跳过。
+
+用 `python -m unittest tests.test_runtime_install -v` 测试配音组件安装。测试用临时的小分片模拟续传、源不支持续传、校验失败和卸载，并验证模型下载进度，整个过程不使用显卡。
+
+
+轻量包可用 `python tests/test_pack.py --zip _pack/terrastory-portable-lite-v0.2.1.zip --empty` 验证空库启动。该模式不会挂入本机的剧情素材库。
+
+静态组还包含按章表情下载、缓存跨目录复用、失败重试、旧版数据兼容和轻量包内容检查。可单独执行 `node tests/ui/test-sim-faces.mjs` 检查表情贴图、缺图后重试和快速切换，或执行 `node tests/test_sim_decisions.mjs` 检查跳句、改选和重开。浏览器阅读套件还会验证立绘特写移动时的表情位置。
+
 ## 一键跑
 
 ```bash
@@ -101,21 +114,19 @@ TS_CHROME="C:/Program Files/Google/Chrome/Application/chrome.exe" node tests/tes
 
 ```bash
 # 直接测一个已解压目录
-python tests/test_pack.py --tree F:\_verify2\terrastory-portable-full
+python tests/test_pack.py --tree _pack\_verify\terrastory-portable-lite
 
 # 自动解压 zip 再测（分片给 part1ofN 即可，自动按 part 顺序逐片解压）
-python tests/test_pack.py --zip _pack/terrastory-portable-full-v0.1.1.zip --work %TEMP%\ts_pack_test
+python tests/test_pack.py --zip _pack/terrastory-portable-lite-v0.2.1.zip --work %TEMP%\ts_pack_test
 
 # 只做静态/接口、不跑浏览器
 python tests/test_pack.py --tree <dir> --only static,api
 
-# 指定素材目录（便携包按设计不带 data/，默认临时挂载仓库 data/ 做页面验证）
-python tests/test_pack.py --tree <dir> --data F:\terrastory\data
+# 需要正文与演出时，显式指定独立的测试库
+python tests/test_pack.py --tree <dir> --data <独立测试库>
 ```
 
-注意：便携包本身不含素材，默认会把仓库 `data/` 以 junction 临时挂到
-`<tree>/app/data`（测完卸载并恢复）。如果两处都没有素材，UI 用例会跳过并说明——
-所以**打包机（有仓库 data/）上产物测试是有页面/演出覆盖的**。
+没有指定测试库时，新包直接验证欢迎页和下载管理。只传 `--only ui` 也会拉起包内后端。根目录的共享素材不会自动挂载。传 `--data` 时测试程序会临时挂载指定的目录并在结束后卸载，请使用独立副本。
 
 ## 打包闸门
 

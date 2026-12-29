@@ -9,7 +9,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const CHROME_CANDIDATES = [
@@ -46,16 +46,20 @@ function killTree(proc) {
 
 function rmProfile(dir) {
   if (!dir) return true;
+  if (dirname(resolve(dir)) !== resolve(tmpdir()) || !/^ts-cdp-[a-z0-9]{6}$/i.test(basename(dir))) {
+    throw new Error('临时浏览器目录越界，取消清理');
+  }
   try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 });
     return !existsSync(dir);
-  } catch {
+  } catch (err) {
+    if (existsSync(dir)) console.warn('[cdp] 临时目录仍被占用', err.code, err.path);
     return !existsSync(dir);
   }
 }
 
 function waitExit(proc, timeoutMs = 8000) {
-  if (!proc || proc.exitCode !== null) return Promise.resolve(true);
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), timeoutMs);
     proc.once('exit', () => { clearTimeout(timer); resolve(true); });
@@ -155,6 +159,7 @@ export async function launchBrowser({
     '--disable-background-networking',
     '--disable-component-update',
     '--disable-sync',
+    '--disable-extensions',
     '--mute-audio',
     '--hide-scrollbars',
     '--window-size=1440,900',
@@ -218,13 +223,19 @@ export async function launchBrowser({
         return page;
       },
       async close() {
-        children.delete(proc);
+        // 先让 Chrome 关闭自己的网络、扩展和缓存进程。直接杀父进程可能留下写入中的文件。
+        try { await conn.send('Browser.close', {}, undefined, 2500); } catch { /* 退出时连接也会关闭 */ }
         try { conn.close(); } catch { /* noop */ }
-        killTree(proc);
+        if (!await waitExit(proc, 3500)) killTree(proc);
         state.chromeExited = await waitExit(proc);
-        if (!keepProfile) state.profileCleaned = rmProfile(profile);
-        else state.profileCleaned = false;
-        profiles.delete(profile);
+        if (state.chromeExited) children.delete(proc);
+        if (!keepProfile && state.chromeExited) {
+          for (const delay of [0, 300, 1000, 2000]) {
+            if (delay) await sleep(delay);
+            if (rmProfile(profile)) { state.profileCleaned = true; break; }
+          }
+        }
+        if (keepProfile || state.profileCleaned) profiles.delete(profile);
       },
     };
   } catch (e) {

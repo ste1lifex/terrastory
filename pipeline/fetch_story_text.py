@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -50,6 +51,7 @@ SCENE_DIR = config.LIBRARY / "scene"
 
 # 顺序就是尝试顺序：官方 raw 优先，两个镜像兜底（内容一致，都是同一个 git 仓库）
 SOURCE_BASES = (
+    "https://cdn.jsdelivr.net/gh/Kengxxiao/ArknightsGameData@master/zh_CN/gamedata/story/",
     "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/"
     "cn/gamedata/story/",
     "https://ghfast.top/https://raw.githubusercontent.com/ArknightsAssets/"
@@ -58,7 +60,7 @@ SOURCE_BASES = (
     "ArknightsGamedata/master/cn/gamedata/story/",
 )
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) terrastory-story/1.0"
-TIMEOUT = 40.0
+TIMEOUT = 10.0
 
 _print_lock = threading.Lock()
 _last_req = [0.0]
@@ -81,7 +83,12 @@ def throttle(min_interval: float) -> None:
         _last_req[0] = time.time()
 
 
-def scene_assets() -> dict[str, str]:
+def script_asset(value: str) -> bool:
+    # 干员档案、模组和集成战略的静态记录引用 Excel 路径或纯文本，并非模拟器脚本。
+    return bool(re.fullmatch(r"(?:activities|obt)/[\w-]+(?:/[\w-]+)*", value))
+
+
+def scene_assets(selected: set[str] | None = None) -> dict[str, str]:
     """asset（``obt/guide/beg/0_welcome_to_guide``）-> 首个引用它的 sceneId。
 
     只读 ``data/library/scene``：包内没有别的地方能可靠列出「这一版镜像到底
@@ -91,7 +98,7 @@ def scene_assets() -> dict[str, str]:
         raise SystemExit(
             f"缺少 {SCENE_DIR}（先跑 pipeline/fetch_library.py 或 bootstrap 的 library 步骤）")
     out: dict[str, str] = {}
-    files = sorted(SCENE_DIR.glob("*.json"))
+    files = sorted(p for p in SCENE_DIR.glob("*.json") if not selected or p.stem in selected)
     if not files:
         raise SystemExit(f"{SCENE_DIR} 是空的（先下载剧情库）")
     for p in files:
@@ -102,7 +109,7 @@ def scene_assets() -> dict[str, str]:
             continue
         for line in d.get("lines") or []:
             asset = str(((line.get("source") or {}).get("asset")) or "").strip()
-            if asset and asset not in out:
+            if script_asset(asset) and asset not in out:
                 out[asset] = str(d.get("id") or p.stem)
                 # 一章只会用到它自己的那份剧本；继续扫下一行只是为了兼容
                 # 极少数一章挂多份 asset 的章节
@@ -173,9 +180,43 @@ def fetch_one(asset: str, dst: Path, force: bool, retries: int,
     return "error:" + (last_err or "unknown")
 
 
+def _has_audio_variables(obj) -> bool:
+    return isinstance(obj, dict) and any(
+        isinstance(v, str) and v.lower().startswith("sound_beta_2/") for v in obj.values()
+    )
+
+
+def load_variables(target: Path) -> dict:
+    try:
+        obj = json.loads(target.read_bytes())  # 同时接受 UTF-8 BOM
+    except (ValueError, OSError):
+        return {}
+    return obj if _has_audio_variables(obj) else {}
+
+
+def fetch_variables(retries: int, *, target: Path | None = None) -> bool:
+    """刷新剧本音频等变量。断网或上游异常时保留原文件。"""
+    target = target or STORY_DIR / "story_variables.json"
+    for base in SOURCE_BASES:
+        try:
+            body = _http_get(base + "story_variables.json", retries)
+            obj = json.loads(body)
+            if not _has_audio_variables(obj):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_bytes(body)
+            tmp.replace(target)
+            return True
+        except (ValueError, OSError, RuntimeError):
+            continue
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="补齐演出用的剧本原文 data/story（只下本地章节实际引用的）")
+    ap.add_argument("--scene", action="append", help="只下载指定章节的演出剧本")
     ap.add_argument("--workers", type=int, default=8, help="并发（默认 8）")
     ap.add_argument("--force", action="store_true", help="已存在的也重下")
     ap.add_argument("--check", action="store_true", help="只报告缺多少，不下载")
@@ -195,7 +236,13 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
-    assets = scene_assets()
+    if args.scene:
+        # 单章优先尽快切换镜像，避免逐站长时间等待。
+        args.retries = 1
+    assets = scene_assets(set(args.scene or ()))
+    if args.scene and not assets:
+        log("所选章节没有独立的演出剧本，仍可阅读正文。")
+        return 1
     todo = sorted(assets)
     if args.limit:
         todo = todo[: args.limit]
@@ -214,6 +261,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         log("[story] 齐全 ✓")
         return 0
+    # 全库更新也可能只有变量表变化。已下载的单章仍可直接复用本地表。
+    target = STORY_DIR / "story_variables.json"
+    if not args.scene or need or not load_variables(target):
+        if not fetch_variables(args.retries):
+            log("[story] 未能刷新音频变量，尝试沿用已有数据")
+            if args.scene and not load_variables(target):
+                return 1
     if not need:
         log("[story] 没有要下的，结束")
         return 0
@@ -264,6 +318,9 @@ def main(argv: list[str] | None = None) -> int:
             log(f"  - {a}: {why[:100]}")
     log(f"elapsed  : {time.time() - t0:.1f}s")
     # 404 是上游缺文件，不算本脚本失败；网络失败才让 bootstrap 重试 / 报错
+    if args.scene and (missing or not (STORY_DIR / "story_variables.json").is_file()):
+        log("所选章节的演出脚本或声音映射缺失。")
+        return 1
     if errors:
         log("")
         log("[story] 网络错误：检查网络（GitHub / 镜像）后重跑，已下载的会跳过。")

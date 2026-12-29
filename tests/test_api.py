@@ -4,6 +4,7 @@
     python tests/run_all.py --only api
     python tests/test_api.py                      # 自己起一个后端
     TS_BASE_URL=http://127.0.0.1:7899 python tests/test_api.py   # 打已有后端
+    复用后端时，将 TS_PINYIN_INDEX 指向该后端的 pinyin_index.json.gz 可启用拼音校验。
 
 断言的是「用户能感知的契约」，不是实现细节：数据非空、正文干净、拼音兜底、
 立绘不猜、缩略图真的是 webp、删除与路径穿越不会误伤仓库。
@@ -13,10 +14,14 @@
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
+import re
 import sys
+import time
 import unittest
+from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
@@ -79,13 +84,12 @@ def portrait_of(scene_id: str, speaker: str) -> dict:
 
 # ------------------------------------------------------------------ 动态挑章节
 def pick_normal() -> dict:
-    """正常章：有正文+演出数据、cast 有说话人、至少一个说话人真有立绘。"""
+    """优先有演出和立绘的章节。只下载正文时，正文、角色和搜索仍应可用。"""
     if "normal" in STATE:
         return STATE["normal"]
     tried = 0
-    for e in entries():
-        if not (e.get("hasMedia") and e.get("hasScene")):
-            continue
+    fallback = None
+    for e in sorted((x for x in entries() if x.get("hasScene")), key=lambda x: not x.get("hasMedia")):
         tried += 1
         if tried > 40:
             break
@@ -93,10 +97,42 @@ def pick_normal() -> dict:
         speakers = [s for s in c.get("speakers") or [] if not s.get("narration")] or (c.get("speakers") or [])
         for s in speakers[:4]:
             pr = portrait_of(e["id"], s["speaker"])
-            if pr.get("sprite"):
-                STATE["normal"] = {"entry": e, "cast": c, "speaker": s["speaker"], "portrait": pr}
+            candidate = {"entry": e, "cast": c, "speaker": s["speaker"], "portrait": pr}
+            if fallback is None or (not fallback["portrait"].get("sprite") and pr.get("sprite")):
+                fallback = candidate
+            if pr.get("thumb"):
+                STATE["normal"] = candidate
                 return STATE["normal"]
-    raise unittest.SkipTest("目录里找不到「有立绘的正常章」，跳过")
+        if fallback and not e.get("hasMedia"):
+            break
+    if not fallback:
+        raise AssertionError("已下载的正文中找不到任何可预览的台词")
+    STATE["normal"] = fallback
+    return fallback
+
+
+def pinyin_sample() -> tuple[str, str]:
+    """从被测库选样。没有音色包仍可检索章节、角色和说话人。"""
+    source = os.environ.get("TS_PINYIN_INDEX")
+    if _BACKEND is None and not source:
+        raise unittest.SkipTest("复用后端时请用 TS_PINYIN_INDEX 指定对应的拼音索引")
+    path = ROOT / "data" / "pinyin_index.json.gz" if _BACKEND else Path(source)
+    # 拼音索引和正文索引分开构建。已指定的索引缺失或损坏应报错。
+    deadline = time.monotonic() + 15
+    while not path.is_file() and time.monotonic() < deadline:
+        time.sleep(0.25)
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        rows = json.load(f)
+    if any(r["text"] == "刻俄柏" for r in rows):
+        return "克恩伯", "刻俄柏"
+    # 全拼和首字母都能命中，避开多义的拼写，保证首条预期唯一。
+    keys = Counter(key for row in rows for key in (row["py"], row["ini"]))
+    for row in rows:
+        if re.fullmatch(r"[\u3400-\u9fff]+", row["text"]):
+            for key in (row["py"], row["ini"]):
+                if re.fullmatch(r"[a-z]{3,24}", key) and keys[key] == 1:
+                    return key, row["text"]
+    raise unittest.SkipTest("拼音索引中没有可唯一匹配的中文词条")
 
 
 def pick_audio() -> dict:
@@ -110,7 +146,9 @@ def pick_audio() -> dict:
         if c.get("audio") and c["audio"].get("count"):
             STATE["audio"] = {"entry": e, "cast": c, "audio": c["audio"]}
             return STATE["audio"]
-    raise unittest.SkipTest("目录里没有「有配音的章」，跳过")
+    if any(e.get("hasAudio") for e in entries()):
+        raise AssertionError("目录显示有配音，但没有任何章节提供有效的音频摘要")
+    return pick_normal()
 
 
 def pick_no_evidence() -> dict:
@@ -130,7 +168,9 @@ def pick_no_evidence() -> dict:
             if pr.get("sprite") is None:
                 STATE["no_evidence"] = {"entry": e, "speaker": s["speaker"], "portrait": pr}
                 return STATE["no_evidence"]
-    raise unittest.SkipTest("探测 40 章都没找到「本章无立绘证据」的章节，跳过")
+    entry = pick_normal()["entry"]
+    speaker = "不存在的角色_qa"
+    return {"entry": entry, "speaker": speaker, "portrait": portrait_of(entry["id"], speaker)}
 
 
 def audio_snapshot() -> dict[str, tuple[int, int]]:
@@ -147,8 +187,6 @@ def audio_snapshot() -> dict[str, tuple[int, int]]:
 
 # ------------------------------------------------------------------ 生命周期
 def _ensure_search_ready(base: str) -> None:
-    import time
-
     deadline = time.monotonic() + 180
     last: dict = {}
     while time.monotonic() < deadline:
@@ -186,8 +224,12 @@ class ApiTest(unittest.TestCase):
         b = boot()
         stats = b.get("stats") or {}
         self.assertGreater(d.get("scenes", 0), 0, "一章正文都没有：data/library/scene 没镜像？")
-        self.assertGreater(d.get("media", 0), 0, "一条演出数据都没有")
-        self.assertGreater(d.get("voices", 0), 0, "参考音色库是空的")
+        voices = _get_json("/api/voices")
+        self.assertEqual(d["voices"], len(voices["voices"]))
+        if not d["voices"]:
+            setup = _get_json("/api/setup/status?light=1")
+            self.assertFalse(setup["dubReady"])
+            self.assertFalse(next(x["ready"] for x in setup["items"] if x["key"] == "voices"))
         self.assertEqual(d.get("scenes"), stats.get("scenes"),
                          "health.scenes 与 boot 目录里的 hasScene 数不一致")
         self.assertGreaterEqual(d.get("media", 0), stats.get("media", 0),
@@ -206,8 +248,11 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(stats.get("scenes"), sum(1 for e in catalog if e.get("hasScene")))
         self.assertEqual(stats.get("media"), sum(1 for e in catalog if e.get("hasMedia")))
         self.assertGreater(stats.get("scenes", 0), 0)
-        self.assertGreater(stats.get("media", 0), 0)
-        self.assertGreater(stats.get("dubbed", 0), 0, "一章配音都没有？")
+        self.assertEqual(stats["dubbed"], sum(bool(e.get("hasAudio")) for e in catalog))
+        missing = next((e for e in catalog if not e["hasScene"]), None)
+        if missing:
+            r = _get("/api/scene/" + quote(missing["id"], safe="") + "?preview=true")
+            self.assertEqual(r.status_code, 404, "目录中的未下载章节不应返回空正文冒充本地章节")
         entry = catalog[0]
         for key in ("id", "title", "category", "chapter", "hasMedia", "hasScene", "hasAudio"):
             self.assertIn(key, entry, f"boot.catalog 条目缺 {key}: {entry}")
@@ -230,12 +275,12 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(has_scene, b["stats"]["scenes"])
         self.assertEqual(has_media, b["stats"]["media"])
         self.assertGreater(has_scene, 0)
-        self.assertGreater(has_media, 0)
 
     def test_scene_normal(self) -> None:
         item = pick_normal()
         sid = item["entry"]["id"]
-        d = _get_json(f"/api/scene/{quote(sid, safe='')}")
+        d = _get_json(f"/api/scene/{quote(sid, safe='')}?preview=true")
+        self.assertIsNone(d["cast"], "纯阅读不应计算配音计划")
         lines = d.get("lines") or []
         self.assertGreater(len(lines), 0, f"{sid} 的 lines 为空")
         self.assertTrue(d.get("title"), "title 为空")
@@ -267,12 +312,11 @@ class ApiTest(unittest.TestCase):
         items = d.get("items") or []
         voices = _get_json("/api/voices").get("voices") or []
         self.assertTrue(speakers, "speakers 为空")
-        self.assertGreater(len(voices), 0)
-        # 不写死 424：voiceOptions 是参考音色库的可用子集，按实测规模取相对下限
-        self.assertGreaterEqual(
-            len(options), max(10, len(voices) // 2),
-            f"voiceOptions 只有 {len(options)} 个（参考音色库 {len(voices)} 个）",
-        )
+        if voices:
+            self.assertGreaterEqual(len(options), min(len(voices), max(10, len(voices) // 2)))
+            self.assertTrue({v["id"] for v in options} <= {v["id"] for v in voices})
+        else:
+            self.assertEqual(d["voiceOptions"], [], "未安装参考音色时不应提供伪造音色")
         self.assertEqual(len(items), d.get("total"), "items 数与 total 不一致")
         self.assertEqual(sum(s.get("count") or 0 for s in speakers), d.get("total"),
                          "各说话人句数之和与 total 不一致")
@@ -281,7 +325,8 @@ class ApiTest(unittest.TestCase):
             self.assertTrue(s.get("speaker"), s)
             self.assertTrue(s.get("voice"), f"说话人没有 voice：{s}")
             self.assertGreaterEqual(s.get("count") or 0, 1, s)
-            self.assertIn(s["voice"], option_ids, f"说话人音色 {s['voice']} 不在 voiceOptions 里")
+            if voices:
+                self.assertIn(s["voice"], option_ids, f"说话人音色 {s['voice']} 不在 voiceOptions 里")
             self.assertIn("chars", s)
             self.assertIn("voiceCounts", s)
         self.assertEqual(set(d.get("defaultVoices") or {}), {s["speaker"] for s in speakers})
@@ -289,6 +334,10 @@ class ApiTest(unittest.TestCase):
     def test_cast_audio_summary(self) -> None:
         item = pick_audio()
         audio = item["cast"].get("audio")
+        if not item["entry"]["hasAudio"]:
+            self.assertFalse(item["cast"]["hasAudio"])
+            self.assertFalse((audio or {}).get("count"))
+            return
         self.assertIsNotNone(audio, f"{item['entry']['id']} 有 index.json 但 cast.audio 为空")
         self.assertGreater(audio.get("count", 0), 0)
         self.assertTrue(audio.get("voices"), "audio.voices 为空")
@@ -299,6 +348,9 @@ class ApiTest(unittest.TestCase):
         item = pick_audio()
         sid = item["entry"]["id"]
         r = _get(f"/api/audio/{quote(sid, safe='')}/index.json")
+        if not item["entry"]["hasAudio"]:
+            self.assertEqual(r.status_code, 404)
+            return
         self.assertEqual(r.status_code, 200, f"index.json 拿不到：{r.status_code} {r.text[:300]}")
         self.assertEqual(r.headers.get("content-type"), "application/json")
         data = r.json()
@@ -332,24 +384,30 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(results[0].get("text"))
 
     def test_search_pinyin_suggest(self) -> None:
-        """UX 断言：打错字时「克恩伯」→ 首条建议「刻俄柏」。数据里没这个干员就跳过。"""
-        item = pick_normal()
-        names = {(v.get("name") or "") for v in item["cast"].get("voiceOptions") or []}
-        if "刻俄柏" not in names:
-            self.skipTest("voiceOptions 里没有「刻俄柏」（素材可能没镜像这个干员），跳过拼音 UX 用例")
-        d = _get_json("/api/search", params={"q": "克恩伯", "limit": 5})
+        """优先验证「克恩伯」→「刻俄柏」，单章库改用实际收录的拼音词条。"""
+        query, expected = pinyin_sample()
+        d = _get_json("/api/search", params={"q": query, "limit": 5})
         suggest = d.get("suggest") or []
-        self.assertTrue(suggest, "「克恩伯」没有拼音兜底建议")
-        self.assertEqual(suggest[0].get("text"), "刻俄柏",
-                         f"首条建议不是刻俄柏：{json.dumps(suggest[:3], ensure_ascii=False)}")
+        self.assertTrue(suggest, f"「{query}」没有拼音兜底建议")
+        self.assertEqual(suggest[0].get("text"), expected,
+                         f"「{query}」首条建议应为「{expected}」：{json.dumps(suggest[:3], ensure_ascii=False)}")
         self.assertGreater(suggest[0].get("score") or 0, 0)
 
     # -- 立绘 -----------------------------------------------------
     def test_portrait_normal(self) -> None:
         item = pick_normal()
         d = item["portrait"]
+        if d.get("sprite") is None:
+            self.assertEqual(d["scope"], "none")
+            self.assertFalse(d["thumb"])
+            self.assertIsNone(d["url"])
+            return
         self.assertIsNotNone(d.get("sprite"), f"{item['speaker']} 在本章有立绘，不该是 None：{d}")
         self.assertEqual(d.get("scope"), "scene")
+        if not _get_json("/api/health")["thumbs"]:
+            self.assertFalse(d["thumb"])
+            self.assertIsNone(d["url"])
+            return
         self.assertTrue(str(d.get("url") or "").startswith("/api/thumb/"))
         self.assertTrue(d.get("thumb"))
         r = _get(d["url"])
@@ -367,6 +425,12 @@ class ApiTest(unittest.TestCase):
     def test_thumb_webp(self) -> None:
         item = pick_normal()
         sprite = item["portrait"].get("sprite")
+        if not _get_json("/api/health")["thumbs"]:
+            self.assertFalse(item["portrait"]["thumb"])
+            r = _get(f"/api/thumb/{quote(sprite or 'qa_no_sprite')}")
+            self.assertEqual(r.status_code, 404)
+            self.assertIn("error", r.json())
+            return
         self.assertTrue(sprite, "拿不到 sprite，无法验证缩略图")
         r = _get(f"/api/thumb/{quote(sprite)}")
         self.assertEqual(r.status_code, 200)
@@ -412,7 +476,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 400, f"非法章节 id 应该 400：{r.status_code} {r.text[:300]}")
         r = _get("/api/voices")
         self.assertEqual(r.status_code, 200)
-        self.assertGreater(r.json().get("count", 0), 0)
+        self.assertEqual(r.json()["count"], len(r.json()["voices"]))
+        self.assertEqual(r.json()["count"], _get_json("/api/health")["voices"])
 
 
 # ------------------------------------------------------------------ 本地库（不经过后端）

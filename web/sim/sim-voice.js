@@ -17,7 +17,7 @@
 
     /* ---------------------------------------------------------------- 配置 */
     var MIN_CHARS = 3;          /* 打字机途中：少于这么多字符不判定（前缀太容易撞） */
-    var MIN_CHARS_FINAL = 2;    /* 整句稳定后：放宽到 2，让「阿梅？！」这类短句也能配音 */
+    var MIN_CHARS_FINAL = 1;    /* 单字须等整句稳定，并且只接受精确匹配 */
     var DEBOUNCE_MS = 100;      /* 打字机合并窗口：30ms/字，100ms 内合并成一次 */
     var STABLE_MS = 320;        /* 最后一次 DOM 变化后多久算「整句稳定」 */
     var GIVE_UP_MS = 2500;      /* 一句超过这么久还没判出来，就记未命中 */
@@ -185,12 +185,13 @@
             return r.json();
         }).then(function (data) {
             var items = (data.items || []).filter(function (it) { return it && it.file; });
+            items.sort(function (a, b) { return (a.i || 0) - (b.i || 0); });
             items.forEach(function (it, k) {
+                it._screen = global.__SIM_SCREEN__ && global.__SIM_SCREEN__.get(it.key);
                 it.idx = k;                                   /* index 里的第几条 */
                 it._n = normalize(it.text);
                 it._t = it.tn ? normalize(it.tn) : it._n;
             });
-            items.sort(function (a, b) { return (a.i || 0) - (b.i || 0); });
             state.meta = data;
             state.items = items;
             state.index = data;
@@ -204,7 +205,7 @@
             warn('配音索引加载失败，配音关闭：', err && err.message ? err.message : err);
             state.enabled = false;
             state.selftestTitle = '索引加载失败：' + (err && err.message ? err.message : err);
-            hud();
+            applyToggle();
         });
     }
 
@@ -219,12 +220,12 @@
         var out = [], seen = {};
         for (var k = 0; k < state.items.length; k++) {
             var it = state.items[k];
-            if (it._n && it._n.lastIndexOf(shown, 0) === 0) { out.push(it); seen[k] = 1; }
+            if (!it._screen && it._n && it._n.lastIndexOf(shown, 0) === 0) { out.push(it); seen[k] = 1; }
         }
         for (var j = 0; j < state.items.length; j++) {
             var it2 = state.items[j];
             if (seen[j]) continue;
-            if (it2._t && it2._t.lastIndexOf(shown, 0) === 0) out.push(it2);
+            if (!it2._screen && it2._t && it2._t.lastIndexOf(shown, 0) === 0) out.push(it2);
         }
         return out;
     }
@@ -244,6 +245,7 @@
         var best = null, bestL = 0, second = 0;
         for (var k = 0; k < state.items.length; k++) {
             var it = state.items[k];
+            if (it._screen) continue;
             var l = Math.max(lcp(shown, it._n), lcp(shown, it._t));
             if (l > bestL) { second = bestL; bestL = l; best = it; }
             else if (l > second) second = l;
@@ -260,12 +262,27 @@
         var need = final ? MIN_CHARS_FINAL : MIN_CHARS;
         if (!shown || shown.length < need) return null;
         var cands = candidatesFor(shown);
+        if (shown.length === 1) {
+            // 「好」不能抢走「好久不见」的首字，也不能用长句的 WAV 代替单字。
+            var full = normalize(engineNow());
+            if (full && full !== shown) return null;
+            var singles = cands.filter(function (c) {
+                return (c._n === shown || c._t === shown) &&
+                    (!nameN || !normalize(c.speaker) || normalize(c.speaker) === nameN);
+            });
+            if (!singles.length) return null;
+            var named = singles.filter(function (c) { return normalize(c.speaker) === nameN; });
+            return { item: preferSeq(named.length ? named : singles), by: 'single' };
+        }
         if (cands.length) {
             var exact = cands.filter(function (c) {
                 return c._n === shown || c._t === shown;
             });
             if (exact.length === 1) return { item: exact[0], by: 'exact' };
-            if (exact.length > 1) return { item: preferSeq(exact), by: 'exact*' };
+            if (exact.length > 1) {
+                var sameSpeaker = exact.filter(function (c) { return normalize(c.speaker) === nameN; });
+                return { item: preferSeq(sameSpeaker.length ? sameSpeaker : exact), by: 'exact*' };
+            }
             if (cands.length === 1) return { item: cands[0], by: 'prefix' };
             /* 多候选：先看说话人，再看剧情顺序 */
             if (nameN) {
@@ -429,12 +446,12 @@
             if (!sys || !sys.stats) return false;
             if (t.hasTimer('dynamic')) return false;          /* 打字机还没打完 */
             if (!t.hasTimer('txt')) return false;             /* 引擎没在等，别硬塞 */
-            var rem = (effectiveDuration(a) - (a.currentTime || 0)) * 1000;
+            var rem = (effectiveDuration(a) - (a.currentTime || 0)) * 1000 / (a.playbackRate || 1);
             if (!(rem > 0) || !isFinite(rem)) return false;
             t.clear('txt');
             t.create('txt', function () {
                 if (t.hasTimer('auto')) { try { global.txt_next(); } catch (e) { } }
-            }, rem);
+            }, Math.max(650, rem + 140));
             state.stats.rearmed++;
             dbg('rearm txt timer ->', Math.round(rem), 'ms');
             return true;
@@ -498,6 +515,7 @@
             warn('new Audio 失败', item.file, e && e.message);
             return null;
         }
+        a.__tsDub = true;
         a.preload = 'auto';
         a.volume = 1;
         /* 倍速：变速不变调（preservesPitch 默认就是 true，显式写一遍） */
@@ -512,6 +530,10 @@
         state.audio = a;
         attachToEngine(a, item);                     /* 先挂上，再开播 */
         attachMeter(a);
+        // 浏览器排队解码的时间不能从台词长度中扣。
+        a.addEventListener('playing', function () {
+            if (state.audio === a) rearmEngineTimer();
+        });
         var p = a.play();
         if (p && p.then) {
             p.then(function () { dbg('playing', item.file, a.duration || '?'); })
@@ -579,6 +601,7 @@
         var ep = state.epoch;
         ep.resolved = true;
         ep.by = by;
+        ep.playedIndex = global.system && global.system.txt && global.system.txt.index;
         state.stats.hits++;
         state.stats.byMode[by] = (state.stats.byMode[by] || 0) + 1;
         state.lastI = item.i || 0;
@@ -623,6 +646,9 @@
         var ep = state.epoch;
         var changedNow = ep && nowRaw != null && ep.nowRaw != null && nowRaw !== ep.nowRaw;
         var fresh = !ep || !continues(ep, shown);
+        // 连续两次“嗯？”可能连标点、说话人都相同。引擎确实前进了才重新匹配。
+        if (ep && ep.by === 'single' && why === 'stable' && typeof ep.playedIndex === 'number' &&
+                global.system && global.system.txt && global.system.txt.index !== ep.playedIndex) fresh = true;
         /* 换句判定：引擎「整句 HTML」变了 或 屏幕文字不是上一句的延长 */
         if (fresh || changedNow) {
             if (ep && !ep.resolved) giveUp('switched');
@@ -640,7 +666,8 @@
         }
         if (ep.resolved) return;
 
-        /* 稳定后放宽阈值：2 字短句（「阿梅？！」归一化后 2 字）也算台词 */
+        /* 打字机可能在首字后暂停。已知整句还没写完时保留本轮匹配。 */
+        if (ep.shown.length === 1 && normalize(nowRaw).length > 1) return;
         ep.sentence = ep.shown.length >= (why === 'stable' ? MIN_CHARS_FINAL : MIN_CHARS);
         if (!ep.sentence) {
             /* 打字机刚吐了几个字：还不够判，继续等（千万别在这判定"结束"，
@@ -665,6 +692,37 @@
     }
 
     /* ---------------------------------------------------------------- 观察 */
+    // Sticker 的 multi 模式在同一 span 里追加文字，只取刚出现的一段。
+    // 用引擎动态节点和整句比对，避免动画重绘、名字标签和旧段落重复触发。
+    function watchScreen() {
+        var root = el('sys_subtitle');
+        if (!root) return;
+        var previous = new WeakMap();
+        state.screenObserver = new MutationObserver(function () {
+            if (!state.enabled || !state.ready) return;
+            var txt = global.system && global.system.txt;
+            var node = txt && txt.dynamic;
+            if (!node || node.parentElement !== root) return;
+            var now = normalize(txt.now);
+            if (!now || normalize(node.textContent) !== now) return;
+            var prior = previous.get(node) || '';
+            if (prior === now) return;
+            previous.set(node, now);
+            var shown = now.startsWith(prior) ? now.slice(prior.length) : now;
+            var candidates = state.items.filter(function (it) {
+                return it._screen === 'screen' && (it._n === shown || it._t === shown);
+            });
+            if (!shown || !candidates.length) return;
+            var item = preferSeq(candidates);
+            var ep = newEpoch(shown, item.text, txt.now, 'screen');
+            ep.shown = shown;
+            ep.raw = item.text;
+            ep.sentence = true;
+            pin(item, 'screen');
+        });
+        state.screenObserver.observe(root, { childList: true, characterData: true, subtree: true });
+    }
+
     function startWatch() {
         var d = dialogEl();
         if (!d) { setTimeout(startWatch, 200); return false; }
@@ -676,6 +734,7 @@
         });
         obs.observe(d, { childList: true, characterData: true, subtree: true });
         state.obs = obs;
+        watchScreen();
 
         var n = nameEl();
         if (n) {
@@ -853,6 +912,13 @@
             [3000, 6000, 9000, 12000, 15000, 18000].forEach(function (ms) {
                 setTimeout(function () { geoDump('t+' + (ms / 1000) + 's'); }, ms);
             });
+        }
+        if (new URLSearchParams(global.location.search).get('voice') === 'none') {
+            state.enabled = false;
+            var button = el('button_voice');
+            if (button) button.style.display = 'none';
+            hudBuild().style.display = 'none';
+            return;
         }
         if (!state.sceneId) {
             log('没有 ?audio=<sceneId>，配音模块待机（按钮不显示）');
