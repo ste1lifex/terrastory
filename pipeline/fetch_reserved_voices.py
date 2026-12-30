@@ -14,7 +14,7 @@
 
 发布包不带 ``data/``、也不允许带音频，所以成品放在公共仓的固定路径
 ``pipeline/seed/voice_refs/``，首启下载到 ``data/voices/``——和角色表、演出剧本
-一样走 GitHub raw + 两个镜像。缺了它们，配音会退到「随便一个干员音色」的兜底
+一样走 GitHub raw、jsDelivr 和两个镜像。缺了它们，配音会退到「随便一个干员音色」的兜底
 （``library.npc_fallback_voice``），旁白/NPC 的听感就不对了。
 
 用法：
@@ -27,16 +27,19 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
-import shutil
+import struct
 import sys
 import time
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from terrastory import config  # noqa: E402
 
@@ -47,14 +50,17 @@ SEED_DIR = ROOT / "pipeline" / "seed" / "voice_refs"
 PUBLIC_BASE = ("https://raw.githubusercontent.com/ste1lifex/terrastory/"
                "main/pipeline/seed/voice_refs/")
 MIRROR_BASES = (
+    "https://cdn.jsdelivr.net/gh/ste1lifex/terrastory@main/pipeline/seed/voice_refs/",
     "https://ghfast.top/https://raw.githubusercontent.com/ste1lifex/"
     "terrastory/main/pipeline/seed/voice_refs/",
     "https://gh-proxy.com/https://raw.githubusercontent.com/ste1lifex/"
     "terrastory/main/pipeline/seed/voice_refs/",
 )
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) terrastory-voice-refs/1.0"
-TIMEOUT = 60.0
+TIMEOUT = 12.0
 MIN_WAV_BYTES = 10_000
+MAX_WAV_BYTES = 4 * 1024 * 1024
+MAX_TEXT_BYTES = 4096
 
 
 def log(msg: str) -> None:
@@ -65,30 +71,59 @@ def target_dir(out: str | None) -> Path:
     return Path(out).expanduser().resolve() if out else config.VOICES
 
 
-def valid_pair(d: Path, vid: str) -> bool:
-    wav = d / f"{vid}.wav"
-    txt = d / f"{vid}.txt"
+def _valid_wav(data: bytes) -> bool:
+    if not MIN_WAV_BYTES <= len(data) <= MAX_WAV_BYTES:
+        return False
+    if int.from_bytes(data[4:8], "little") + 8 != len(data):
+        return False
     try:
-        if not wav.is_file() or wav.stat().st_size < MIN_WAV_BYTES:
-            return False
-        with wav.open("rb") as fh:
-            if fh.read(4) != b"RIFF":
+        with wave.open(io.BytesIO(data), "rb") as src:
+            frames = src.getnframes()
+            if (src.getsampwidth() != 2 or src.getnchannels() not in (1, 2)
+                    or not 8000 <= src.getframerate() <= 96000
+                    or not 0.3 <= frames / src.getframerate() <= 30):
                 return False
-        return txt.is_file() and bool(txt.read_text(encoding="utf-8").strip())
+            pcm = src.readframes(frames)
+            return len(pcm) == frames * src.getnchannels() * 2 and any(pcm)
+    except (wave.Error, EOFError, struct.error, ValueError, RuntimeError):
+        return False
+
+
+def _valid_text(data: bytes, *, chinese: bool = False) -> bool:
+    if len(data) > MAX_TEXT_BYTES:
+        return False
+    try:
+        text = data.decode("utf-8-sig").strip()
+    except UnicodeError:
+        return False
+    if chinese and not any("\u3400" <= c <= "\u9fff" for c in text):
+        return False  # 部分镜像会返回 HTTP 200 和纯文本错误页
+    return (bool(text) and not text.startswith(("<", "{", "["))
+            and "\x00" not in text and "\ufffd" not in text and any(c.isalpha() for c in text))
+
+
+def valid_pair(d: Path, vid: str) -> bool:
+    try:
+        with (d / f"{vid}.txt").open("rb") as txt:
+            if not _valid_text(txt.read(MAX_TEXT_BYTES + 1)):
+                return False
+        with (d / f"{vid}.wav").open("rb") as wav:
+            return _valid_wav(wav.read(MAX_WAV_BYTES + 1))
     except OSError:
         return False
 
 
 def _http_get(url: str, retries: int = 3) -> bytes:
+    limit = MAX_WAV_BYTES if url.endswith(".wav") else MAX_TEXT_BYTES
     last: Exception | None = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA,
                                                        "Accept-Encoding": "identity"})
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                body = resp.read()
-            if not body:
-                raise RuntimeError("empty body")
+                body = resp.read(limit + 1)
+            if not body or len(body) > limit:
+                raise RuntimeError("响应大小异常")
             return body
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -112,11 +147,10 @@ def from_seed(d: Path, vid: str) -> bool:
     """源码树里直接复制（开发机 / 从源码跑），不联网。"""
     src_wav = SEED_DIR / f"{vid}.wav"
     src_txt = SEED_DIR / f"{vid}.txt"
-    if not (src_wav.is_file() and src_txt.is_file()):
+    if not valid_pair(SEED_DIR, vid):
         return False
-    d.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src_wav, d / f"{vid}.wav")
-    shutil.copy2(src_txt, d / f"{vid}.txt")
+    _write_atomic(d / src_wav.name, src_wav.read_bytes())
+    _write_atomic(d / src_txt.name, src_txt.read_bytes())
     return True
 
 
@@ -125,16 +159,15 @@ def from_net(d: Path, vid: str, bases: tuple[str, ...], retries: int) -> tuple[b
     for base in bases:
         try:
             wav = _http_get(base + f"{vid}.wav", retries=retries)
-            if len(wav) < MIN_WAV_BYTES or wav[:4] != b"RIFF":
+            if not _valid_wav(wav):
                 last = f"not a wav ({len(wav)} B)"
                 continue
             txt = _http_get(base + f"{vid}.txt", retries=retries)
-            text = txt.decode("utf-8", "replace").strip()
-            if not text:
-                last = "empty txt"
+            if not _valid_text(txt, chinese=base == PUBLIC_BASE or base in MIRROR_BASES):
+                last = "参考文本无效"
                 continue
             _write_atomic(d / f"{vid}.wav", wav)
-            _write_atomic(d / f"{vid}.txt", text.encode("utf-8"))
+            _write_atomic(d / f"{vid}.txt", txt)
             return True, ""
         except urllib.error.HTTPError as exc:
             last = f"HTTP {exc.code} {base.split('/')[2]}"
@@ -150,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true", help="已存在的也重下")
     ap.add_argument("--out", default="", help="输出目录（默认 data/voices）")
     ap.add_argument("--url-base", default="", help="覆盖下载源（测试用）")
-    ap.add_argument("--retries", type=int, default=3, help="单文件重试次数")
+    ap.add_argument("--retries", type=int, default=1, help="每个源的单文件尝试次数")
     args = ap.parse_args(argv)
 
     try:

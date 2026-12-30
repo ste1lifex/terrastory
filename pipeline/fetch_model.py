@@ -52,6 +52,8 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
+import uuid
 import time
 import urllib.error
 import urllib.parse
@@ -108,15 +110,41 @@ CODE_SOURCES = (
 WEIGHT_KEYS = (
     "flow/flow.pt",
     "flow/config.yaml",
+    "hift/hift.pt",  # 应用使用 24 kHz，实际由 HiFT 合成
+    "llm/config.json",
     "llm/model.safetensors.index.json",
     "llm/model-00001-of-00002.safetensors",
     "llm/model-00002-of-00002.safetensors",
     "speech_tokenizer/model.safetensors",
+    "speech_tokenizer/config.json",
+    "speech_tokenizer/preprocessor_config.json",
+    "vq32k-phoneme-tokenizer/tokenizer_config.json",
+    "vq32k-phoneme-tokenizer/tokenization_chatglm.py",
     "vocos2d/generator_jit.ckpt",
     "vq32k-phoneme-tokenizer/tokenizer.model",
 )
 CODE_EST = 60 * MB
-CODE_KEYS = ("glmtts_inference.py", "utils", "ckpt")
+# 防止断点文件或缓存撑大目录，掩盖截断的大文件。最终下载仍按服务端逐文件大小校验。
+MIN_BYTES = {
+    "flow/flow.pt": 800 * MB,
+    "hift/hift.pt": 70 * MB,
+    "llm/model-00001-of-00002.safetensors": 4500 * MB,
+    "llm/model-00002-of-00002.safetensors": 1100 * MB,
+    "speech_tokenizer/model.safetensors": 1500 * MB,
+    "vocos2d/generator_jit.ckpt": 50 * MB,
+    "frontend/campplus.onnx": 20 * MB,
+}
+CODE_KEYS = (
+    "glmtts_inference.py", "frontend/campplus.onnx", "llm/glmtts.py",
+    "flow/flow.py", "flow/dit.py", "flow/modules.py",
+    "cosyvoice/cli/frontend.py", "cosyvoice/hifigan_cosy2/f0_predictor.py",
+    "cosyvoice/hifigan_cosy2/generator.py", "cosyvoice/transformer/activation.py",
+    "cosyvoice/utils/common.py", "cosyvoice/utils/frontend_utils.py", "cosyvoice/utils/mask.py",
+    "utils/audio.py", "utils/block_mask_util.py", "utils/file_utils.py",
+    "utils/glm_g2p.py", "utils/hift_util.py", "utils/seed_util.py", "utils/tts_model_util.py",
+    "utils/vocos_util.py", "utils/whisper_models/configuration_whisper.py",
+    "utils/whisper_models/modeling_whisper.py", "utils/yaml_util.py",
+)
 
 _STOP = threading.Event()
 _PRINT_LOCK = threading.Lock()
@@ -172,23 +200,34 @@ def dir_bytes(path: Path, skip_top: tuple[str, ...] = ()) -> int:
     return total
 
 
-def weights_ready(weights: Path) -> bool:
-    if not weights.is_dir():
+def _files_present(folder: Path, keys: tuple[str, ...]) -> bool:
+    try:
+        for rel in keys:
+            p = folder / rel
+            if not p.is_file() or p.stat().st_size < MIN_BYTES.get(rel, 1):
+                return False
+    except OSError:
         return False
-    for rel in WEIGHT_KEYS:
-        p = weights / rel
-        if not p.is_file() or p.stat().st_size <= 0:
-            return False
-    return dir_bytes(weights) >= int(7.5 * GB)
+    return True
+
+
+def weights_ready(weights: Path) -> bool:
+    return _files_present(weights, WEIGHT_KEYS)
 
 
 def code_files_ok(code: Path) -> bool:
-    """代码本体在不在（ckpt 链接另算：权重没下完时 ckpt 不存在是正常的）。"""
-    return (code / "glmtts_inference.py").is_file() and (code / "utils").is_dir()
+    return _files_present(code, CODE_KEYS)
+
+
+def _linked_to(link: Path, weights: Path) -> bool:
+    try:
+        return weights.is_dir() and link.samefile(weights)
+    except (OSError, RuntimeError):
+        return False
 
 
 def code_ready(code: Path) -> bool:
-    return code_files_ok(code) and (code / "ckpt").exists()
+    return code_files_ok(code) and _linked_to(code / "ckpt", code.parent / "weights/glm_tts")
 
 
 # ---------------------------------------------------------------- HTTP
@@ -409,63 +448,45 @@ def _download_code_zip(dest_zip: Path, limiter: Limiter) -> None:
     raise IOError(f"代码下载失败（{last}）")
 
 
-def _remove_code_dir(code: Path) -> bool:
-    """删代码目录，但**绝不能穿过 ckpt junction 删到权重**。"""
-    ckpt = code / "ckpt"
-    if ckpt.exists() or ckpt.is_symlink():
-        try:
-            os.rmdir(ckpt)                      # 只摘链接，不动目标
-        except OSError as e:
-            log(f"  ! 摘不掉 {ckpt}：{e}；先把旧目录改名，不动它")
-            old = code.with_name(code.name + "_old")
-            try:
-                if old.exists():
-                    shutil.rmtree(old, ignore_errors=True)
-                os.replace(code, old)
-            except OSError:
-                return False
-            return True
-    shutil.rmtree(code, ignore_errors=True)
-    return not code.exists()
-
-
 def install_code(home: Path, limiter: Limiter, force: bool = False) -> None:
     code = home / "code_glm"
     if code_files_ok(code) and not force:
         log(f"[model] 推理代码已存在：{code}")
         return
-    tmp = home / "_code_zip"
-    tmp.mkdir(parents=True, exist_ok=True)
-    zpath = tmp / "GLM-TTS.zip"
-    log("[model] 下载 GLM-TTS 推理代码（GitHub zipball，约 60 MB）")
-    _download_code_zip(zpath, limiter)
-    log("[model] 解压推理代码…")
-    extract = tmp / "extract"
-    if extract.exists():
-        shutil.rmtree(extract, ignore_errors=True)
-    with zipfile.ZipFile(zpath) as zf:
-        zf.extractall(extract)
-    roots = [p for p in extract.iterdir() if p.is_dir()]
-    src = roots[0] if len(roots) == 1 else extract
-    staging = home / "_code_new"
-    if staging.exists():
-        shutil.rmtree(staging, ignore_errors=True)
-    shutil.copytree(src, staging)
-    if code.exists() and not _remove_code_dir(code):
-        log(f"[model] !! 旧代码目录 {code} 清不掉，跳过替换（先用着旧的）")
-        shutil.rmtree(staging, ignore_errors=True)
-        shutil.rmtree(tmp, ignore_errors=True)
-        return
-    os.replace(staging, code)
-    shutil.rmtree(tmp, ignore_errors=True)
+    # 新包先在独立目录中检查。旧目录（含用户文件和 ckpt 联接）原样保留。
+    with tempfile.TemporaryDirectory(dir=home, prefix="_code_zip-") as temp:
+        zpath = Path(temp) / "GLM-TTS.zip"
+        log("[model] 下载 GLM-TTS 推理代码（GitHub zipball，约 60 MB）")
+        _download_code_zip(zpath, limiter)
+        extract = Path(temp) / "extract"
+        with zipfile.ZipFile(zpath) as zf:
+            zf.extractall(extract)
+        roots = [p for p in extract.iterdir() if p.is_dir()]
+        src = roots[0] if len(roots) == 1 else extract
+        if not code_files_ok(src):
+            raise IOError("推理代码不完整，已保留原目录")
+        backup = None
+        if os.path.lexists(code):
+            backup = home / ("code_glm_old_" + uuid.uuid4().hex)
+            code.rename(backup)
+            log(f"[model] 已保留旧推理目录：{backup}")
+        try:
+            src.rename(code)
+        except OSError:
+            if backup and not os.path.lexists(code):
+                backup.rename(code)
+            raise
     log(f"[model] 代码就位：{code}")
 
 
 def ensure_ckpt(code: Path, weights: Path) -> bool:
     """gen_chapter 的载入逻辑按 code/ckpt/… 找模型 → 建 junction/symlink。"""
     link = code / "ckpt"
-    if link.exists():
+    if _linked_to(link, weights):
         return True
+    if os.path.lexists(link):
+        log(f"[model] {link} 已损坏或未指向 {weights}。请先将 ckpt 改名保留，再重试。")
+        return False
     if not code.is_dir() or not weights.is_dir():
         return False
     if os.name == "nt":
@@ -473,9 +494,9 @@ def ensure_ckpt(code: Path, weights: Path) -> bool:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             r = subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(link), str(weights)],
-                capture_output=True, text=True, timeout=30, creationflags=flags,
+                capture_output=True, text=True, errors="replace", timeout=30, creationflags=flags,
             )
-            if r.returncode == 0 and link.exists():
+            if r.returncode == 0 and _linked_to(link, weights):
                 log(f"[model] 已建立 ckpt 目录联接：{link} → {weights}")
                 return True
             log(f"  ! mklink /J 失败（{r.stderr.strip() or r.stdout.strip()}）")
@@ -484,7 +505,7 @@ def ensure_ckpt(code: Path, weights: Path) -> bool:
     try:
         os.symlink(weights, link, target_is_directory=True)
         log(f"[model] 已建立 ckpt 符号链接：{link} → {weights}")
-        return True
+        return _linked_to(link, weights)
     except OSError as e:
         log(f"  ! 建 {link} 链接失败：{e}")
         log("    不影响权重下载；需要时手动执行："
@@ -561,9 +582,10 @@ def main(argv: list[str] | None = None) -> int:
     # 2) 权重
     if weights_ready(weights):
         log(f"[model] 权重已就绪：{weights}（{human(dir_bytes(weights))}）")
-        ensure_ckpt(code, weights)
-        if not code_ready(code):
+        if not code_files_ok(code):
             log("[model] 权重已齐，但推理代码还没就位；再点一次下载会补代码。")
+            return 1
+        if not ensure_ckpt(code, weights):
             return 1
         emit(done=1, total=1, percent=100.0, speed=0.0, phase="权重已就绪")
         return 0
@@ -658,11 +680,15 @@ def main(argv: list[str] | None = None) -> int:
             log("     " + str(line))
         log("[model]    重新运行本命令会只补缺的文件（已下的不会重下）。")
         return 1
-    meter.finish()
-    ensure_ckpt(code, weights)
-    if not code_ready(code):
+    if not weights_ready(weights):
+        log("[model] 权重缺失或文件长度异常，请检查下载源后重试。")
+        return 1
+    if not code_files_ok(code):
         log("[model] 权重已齐，但推理代码还没就位；再点一次下载会补代码。")
         return 1
+    if not ensure_ckpt(code, weights):
+        return 1
+    meter.finish()
     log("[model] 全部完成：权重 + 代码 + ckpt 链接。")
     return 0
 

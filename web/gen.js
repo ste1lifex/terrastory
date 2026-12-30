@@ -513,19 +513,24 @@
 
     /* 试听参考音色：同一条 Audio 复用，切歌先停；按钮上给个短暂状态 */
     let _pv = null, _pvBtn = null;
-    function preview(id, btn) {
-      if (_pv) { try { _pv.pause(); } catch (_) {} _pv = null; }
+    function stopPreview() {
+      if (_pv) _pv.pause();
       if (_pvBtn) _pvBtn.classList.remove('is-playing');
-      if (_pvBtn === btn) { _pvBtn = null; return; }   // 再点一次 = 停止
+      _pv = null;
+      _pvBtn = null;
+    }
+    function preview(id, btn) {
+      const same = _pvBtn === btn;
+      stopPreview();
+      if (same) return;
       const url = apiUrl(`/api/voice/${encodeURIComponent(id)}/preview`);
       const a = new Audio(url);
       _pv = a; _pvBtn = btn;
       btn.classList.add('is-playing');
-      a.addEventListener('ended', () => {
-        if (_pvBtn === btn) { btn.classList.remove('is-playing'); _pvBtn = null; }
-      });
-      a.addEventListener('error', () => { btn.classList.remove('is-playing'); });
-      a.play().catch(() => btn.classList.remove('is-playing'));
+      const finish = () => { if (_pv === a) stopPreview(); };
+      a.addEventListener('ended', finish);
+      a.addEventListener('error', finish);
+      a.play().catch(finish);
     }
 
     function optHtml(v, i, needle) {
@@ -544,6 +549,7 @@
     }
 
     function render() {
+      stopPreview();
       build();
       const raw = q.trim();
       const ql = raw.toLowerCase();
@@ -681,6 +687,7 @@
     }
 
     function closePanel(restore) {
+      stopPreview();
       const p = owner;
       if (!p) return;
       owner = null;
@@ -1149,7 +1156,7 @@
     if (!hint) return;
     hint.textContent = changed
       ? `已改 ${changed} 个角色 · 影响 ${fmt(affected)} 句（未点“生成”前不会写盘）`
-      : '全部使用默认判定（library.voice_for）';
+      : '全部使用默认音色';
     hint.classList.toggle('is-warn', changed > 0);
   }
 
@@ -1249,6 +1256,8 @@
     $('#genBtn').disabled = busy;
     $('#genBtn').textContent = busy ? '生成中…' : S.needModel ? '安装配音组件' : '开始生成';
     $('#cancelBtn').disabled = !busy;
+    $('#delAudio').disabled = busy;
+    for (const btn of document.querySelectorAll('.row-redo')) btn.disabled = busy;
     for (const r of document.querySelectorAll('input[name=genmode], #genLimit, #resetCast')) r.disabled = busy;
     for (const it of S.rows) it.picker.setDisabled(busy);
   }
@@ -1279,7 +1288,7 @@
       genButtons();
       toast('提交失败：' + (e.message || e), 6000);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '重配'; }
+      if (btn) { btn.disabled = S.busy; btn.textContent = '重配'; }
     }
   }
 
@@ -1313,7 +1322,7 @@
     $('#log').textContent = '';
     $('#genHint').textContent = cast && Object.keys(cast).length
       ? `携带 ${Object.keys(cast).length} 个自定义音色`
-      : '使用 library.voice_for 默认音色';
+      : '使用默认音色';
     try {
       const res = await postJson('/api/dub/' + encodeURIComponent(S.sceneId), {
         cast, limit, force: mode === 'force', lang: 'zh',
@@ -1357,7 +1366,7 @@
     try {
       d = await api('/api/jobs?scene=' + encodeURIComponent(S.sceneId));
     } catch { return; }
-    if (seq !== _attachSeq || !S.sceneId) return;
+    if (seq !== _attachSeq || !S.sceneId || S.busy) return;
     const j = (d.jobs || [])[0];
     if (!j) return;
     S.jobId = j.id;
@@ -1425,6 +1434,7 @@
       await postJson('/api/jobs/' + encodeURIComponent(S.jobId) + '/cancel', {});
       toast('已发送取消请求');
     } catch (e) {
+      $('#cancelBtn').disabled = !S.busy;
       toast('取消失败：' + (e.message || e));
     }
   }

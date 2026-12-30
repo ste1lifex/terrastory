@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -47,13 +48,14 @@ import numpy as np
 # --------------------------------------------------------------------------
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from pipeline.build_name_map import load_excel_table, table_sources  # noqa: E402
+
 VOICE_DIR = os.path.join(ROOT, "data", "voices")
 CACHE_DIR = os.path.join(VOICE_DIR, ".cache")
 
-TABLE_URL = (
-    "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/"
-    "master/cn/gamedata/excel/charword_table.json"
-)
 # 中文语音包。注意：ArknightsAssets2 的 voice 分支文件名也是 cn_XXX，
 # 但内容是日配（whisper 实测语种=ja），拿它当参考会让克隆出「外国人中文」。
 # Aceship/Arknight-voices 的 voice_cn/ 才是真中文（语种=zh）。
@@ -294,28 +296,29 @@ def clean_text(raw: str) -> str:
     return t
 
 
+def _char_words(data) -> dict:
+    words = data.get("charWords") if isinstance(data, dict) else None
+    if not isinstance(words, dict) or not words:
+        raise ValueError("语音表为空")
+    # charId 也用于本地音色文件名。除干员外，国服表还包含 ac_s_closur。
+    for row in words.values():
+        if (not isinstance(row, dict)
+                or not isinstance(row.get("charId"), str)
+                or not re.fullmatch(r"(?:char|ac)_[a-zA-Z0-9_]{1,96}", row["charId"])
+                or not all(isinstance(row.get(k), str)
+                           for k in ("voiceTitle", "voiceText", "voiceAsset"))):
+            raise ValueError("语音表格式错误")
+    if not any(row["voiceTitle"] in TITLE_RANK and row["voiceText"].strip()
+               and row["voiceAsset"].replace("\\", "/").startswith(row["charId"] + "/")
+               for row in words.values()):
+        raise ValueError("语音表中没有可用的中文干员台词")
+    return words
+
+
 def load_table() -> dict[str, Any]:
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    cached = os.path.join(CACHE_DIR, "charword_table.json")
-    roots = [cached, os.path.join(ROOT, "cw.json")]
-    for path in roots:
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict) and isinstance(data.get("charWords"), dict):
-                if os.path.abspath(path) != os.path.abspath(cached):
-                    log(f"[table] using local {os.path.relpath(path, ROOT)}")
-                return data["charWords"]
-        except Exception:
-            continue
-    log(f"[table] downloading {TABLE_URL}")
-    body = http_get(TABLE_URL)
-    with open(cached, "wb") as fh:
-        fh.write(body)
-    data = json.loads(body.decode("utf-8"))
-    return data["charWords"]
+    return load_excel_table(Path(CACHE_DIR) / "charword_table.json",
+                            table_sources("charword_table.json"), _char_words,
+                            Path(ROOT) / "cw.json")
 
 
 @dataclass
@@ -363,6 +366,8 @@ def build_candidates(entries: list[dict]) -> list[Candidate]:
         # character's own directory; this also de-duplicates repeated voiceIds.
         char_id = str(w.get("charId") or "")
         if asset.replace("\\", "/").split("/")[0] != char_id:
+            continue
+        if not re.fullmatch(r"[a-zA-Z0-9_]+[/\\][a-zA-Z0-9_-]+", asset):
             continue
         voice_id = str(w.get("voiceId") or "")
         key = voice_id or asset

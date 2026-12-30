@@ -31,7 +31,7 @@ def _table(url: str, deadline: float) -> dict:
     if left <= 0:
         raise TimeoutError("目录下载超时")
     with requests.get(url, timeout=(min(3, left), min(5, left)), stream=True,
-                      allow_redirects=False, headers={"User-Agent": "TerraStory/0.2.1"}) as response:
+                      allow_redirects=False, headers={"User-Agent": "TerraStory/0.2.2"}) as response:
         if response.status_code != 200:
             raise ValueError(f"HTTP {response.status_code}")
         if int(response.headers.get("Content-Length", 0)) > _LIMIT:

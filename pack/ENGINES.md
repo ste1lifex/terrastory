@@ -1,14 +1,14 @@
 # Windows 轻量版和配音组件
 
-## v0.2.1 发行文件
+## v0.2.2 主程序与 v0.2.1 配音环境
 
-普通用户下载 `terrastory-portable-lite-v0.2.1.zip` 即可。程序从随包的 [engine-glm.json](../terrastory/engine-glm.json) 读取可选环境的版本、文件名、下载地址、大小和 SHA-256。请把以下三个文件保持原名，作为同一仓库 `v0.2.1` Release 的独立附件上传。无需把整个目录再打成一个包。
+普通用户下载 `terrastory-portable-lite-v0.2.2.zip` 即可。程序从随包的 [engine-glm.json](../terrastory/engine-glm.json) 读取可选环境的版本、文件名、下载地址、大小和 SHA-256。以下三个附件保留在 [v0.2.1](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.1)。v0.2.2 只发布主程序和校验文件。
 
 - `terrastory-glm-win-x64-v0.2.1.zip.001`
 - `terrastory-glm-win-x64-v0.2.1.zip.002`
 - `terrastory-glm-win-x64-v0.2.1.zip.003`
 
-需要离线导入时，可将这三个分片放在 `_pack/engine-glm-v0.2.1/`，运行 `python pack/merge_engine.py`。脚本会核对校验值，在同一目录生成可直接导入的完整环境 ZIP。GitHub Release 只需提供三个分片。
+需要离线导入时，可将这三个分片放在 `_pack/engine-glm-v0.2.1/`，运行 `python pack/merge_engine.py`。脚本会核对校验值，在同一目录生成可直接导入的完整环境 ZIP。
 
 应用版本升级时，依赖没有变化即可保留此清单和原来的 Release 下载地址。无需再次打包、上传或下载配音环境。
 

@@ -13,7 +13,7 @@
 用 `python -m unittest tests.test_runtime_install -v` 测试配音组件安装。测试用临时的小分片模拟续传、源不支持续传、校验失败和卸载，并验证模型下载进度，整个过程不使用显卡。
 
 
-轻量包可用 `python tests/test_pack.py --zip _pack/terrastory-portable-lite-v0.2.1.zip --empty` 验证空库启动。该模式不会挂入本机的剧情素材库。
+轻量包可用 `python tests/test_pack.py --zip _pack/terrastory-portable-lite-v0.2.2.zip --empty` 验证空库启动。该模式不会挂入本机的剧情素材库。
 
 静态组还包含按章表情下载、缓存跨目录复用、失败重试、旧版数据兼容和轻量包内容检查。可单独执行 `node tests/ui/test-sim-faces.mjs` 检查表情贴图、缺图后重试和快速切换，或执行 `node tests/test_sim_decisions.mjs` 检查跳句、改选和重开。浏览器阅读套件还会验证立绘特写移动时的表情位置。
 
@@ -117,7 +117,7 @@ TS_CHROME="C:/Program Files/Google/Chrome/Application/chrome.exe" node tests/tes
 python tests/test_pack.py --tree _pack\_verify\terrastory-portable-lite
 
 # 自动解压 zip 再测（分片给 part1ofN 即可，自动按 part 顺序逐片解压）
-python tests/test_pack.py --zip _pack/terrastory-portable-lite-v0.2.1.zip --work %TEMP%\ts_pack_test
+python tests/test_pack.py --zip _pack/terrastory-portable-lite-v0.2.2.zip --work %TEMP%\ts_pack_test
 
 # 只做静态/接口、不跑浏览器
 python tests/test_pack.py --tree <dir> --only static,api

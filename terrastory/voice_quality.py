@@ -36,21 +36,49 @@ def _first_take(samples, rate: int):
     return first
 
 
+def _short_output_error(exc: Exception) -> bool:
+    """GLM 可能在拼接空输出或处理过短的声学帧时就报错，此时还没有波形可检查。"""
+    message = str(exc).strip().lower()
+    if message.startswith("argument #"):  # torch 的反射填充会带参数编号
+        message = message.partition(":")[2].lstrip()
+    return message.startswith((
+        "torch.cat(): expected a non-empty list of tensors",
+        "stack expects a non-empty tensorlist",
+        "need at least one array to concatenate",
+        "zero-size array to reduction operation maximum which has no identity",
+        "padding size should be less than the corresponding input dimension",
+        "empty waveform", "empty audio", "audio is empty",
+        "audio is too short", "input length is too short",
+    )) or (
+        message.startswith("calculated padded input size per channel:")
+        and "kernel size can't be greater than actual input size" in message
+    )
+
+
 def generate_checked(render, text: str, seed: int, rate: int):
     """只在语音无效时换种子重试，不在台词里添加其他词句。"""
+    short = len(text) <= 8
     for attempt in range(4):
         prompt = text if attempt < 2 else "……" + text + "……"
-        samples = render(prompt, seed + attempt * 1037)
+        try:
+            samples = render(prompt, seed + attempt * 1037)
+        except (RuntimeError, ValueError) as exc:
+            # 只认短句输出的已知错误。显存、模型和运行环境故障应立即交还调用方。
+            if not short or not _short_output_error(exc):
+                raise
+            continue
         try:
             check(samples, rate)
         except ValueError:
-            if attempt < 3:
-                continue
-            if len(text) > 8:
+            if not short and attempt == 3:
                 raise
-            samples = _first_take(render(text + "……" + text, seed + 1261), rate)
-        x = np.asarray(samples, dtype=np.float32)
-        rms = float(np.sqrt(np.mean(x ** 2)))
-        if len(text) <= 8 and rms < .045:
-            x = x * min(.072 / rms, .93 / np.max(np.abs(x)))
-        return x
+            continue
+        break
+    else:
+        samples = _first_take(render(text + "……" + text, seed + 1261), rate)
+
+    x = np.asarray(samples, dtype=np.float32)
+    rms = float(np.sqrt(np.mean(x ** 2)))
+    if short and rms < .045:
+        x = x * min(.072 / rms, .93 / np.max(np.abs(x)))
+    return x

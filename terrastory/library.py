@@ -1066,7 +1066,7 @@ def voice_catalog() -> list[dict]:
                 "name": display,
                 "official": "",
                 "story": "" if not label or label == display else label,
-                "npc": vid == "_npc",
+                "npc": vid in END_KEEP,
             }
         )
     return out

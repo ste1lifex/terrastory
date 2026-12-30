@@ -34,10 +34,8 @@ RAW_CANDIDATES = [OUT / "Widget_ScenarioSimulator.raw", OSS / "Widget_ScenarioSi
 # 只放需要「改过」的文件；引擎静态资源（css/jquery/preloadjs/toolbox/ui/fonts）
 # 留在 pipeline/oss，由 tstory://web 与 dev-server 的 /sim/ 路由兜底读取，
 # 避免把 8.9 MB 字体在仓库里存两份。
-STATIC_FILES = [
-    "sim-voice.js",
-    "sim-voice-selftest.js",
-]
+# 配音匹配器直接维护在 web/sim 下。旧的 OSS 版本会覆盖桌面端的单字和字幕匹配。
+STATIC_FILES = ["sim-voice-selftest.js"]
 STATIC_DIRS: list[str] = []
 
 # 播放控制条的源文件（我们自己的，不在 pipeline/oss 里）
@@ -91,27 +89,6 @@ def inject_voice_button(body: str) -> str:
         print("  [warn] 找不到 button_reset，配音按钮未注入", flush=True)
         return body
     return body[:m.end()] + VOICE_BTN + body[m.end():]
-
-
-def patch_voice(src: Path, dst: Path) -> None:
-    """配音模块的音频根改成可配置（Electron 下是 tstory://audio/）。"""
-    s = src.read_text(encoding="utf-8")
-    if "__SIM_AUDIO_BASE__" not in s:
-        s = s.replace(
-            "var url = '/audio/' + encodeURI(state.sceneId) + '/index.json';",
-            "var url = (global.__SIM_AUDIO_BASE__ || '/audio/') + encodeURI(state.sceneId) + '/index.json';")
-        s = s.replace(
-            "var url = '/audio/' + encodeURI(state.sceneId) + '/' + item.file;",
-            "var url = (global.__SIM_AUDIO_BASE__ || '/audio/') + encodeURI(state.sceneId) + '/' + item.file;")
-        # 头部注释补一行
-        s = s.replace("var SELF = 'sim-voice';",
-                      "var SELF = 'sim-voice';\n/* -- Electron 集成：音频根可配（见 desktop/tools/build_sim_host.py）-- */", 1)
-        # 调试 HUD 每 400ms 刷新进度，逐帧比对时会把画面变脏；?hud=0 关掉
-        # 注意：必须放在 setAttribute('style', …) 之后，否则整个 style 会被覆盖回去
-        s = s.replace("        document.body.appendChild(hudBox);",
-                      "        if (new URLSearchParams(global.location.search).get('hud') === '0') hudBox.style.display = 'none';\n"
-                      "        document.body.appendChild(hudBox);")
-    dst.write_text(s, encoding="utf-8")
 
 
 HEAD = """<!doctype html>
@@ -749,6 +726,8 @@ def main() -> None:
     raw = raw_path.read_text(encoding="utf-8", errors="replace")
     body, scripts = extract(raw)
     print(f"骨架 {len(body)} 字符 / 内联脚本 {len(scripts)} 块", flush=True)
+    if not (OUT / "sim-voice.js").is_file():
+        raise SystemExit("缺少 web/sim/sim-voice.js，请从仓库恢复桌面端配音模块")
     if args.check:
         return
 
@@ -760,9 +739,7 @@ def main() -> None:
         if not src.is_file():
             raise SystemExit(f"缺少 {src}")
         dst = OUT / name
-        if name == "sim-voice.js":
-            patch_voice(src, dst)
-        elif not dst.is_file() or src.read_bytes() != dst.read_bytes():
+        if not dst.is_file() or src.read_bytes() != dst.read_bytes():
             shutil.copy2(src, dst)
     for d in STATIC_DIRS:
         s = OSS / d

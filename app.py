@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -73,6 +74,19 @@ app.add_middleware(
 # ---------------------------------------------------------------- 配音任务
 JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
+_DUB_ENV_KEYS = (
+    "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "TEMP", "TMP", "HF_HUB_OFFLINE",
+)
+
+
+def _stop_dub_process(proc) -> None:
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def _run_job(
@@ -85,42 +99,48 @@ def _run_job(
     only_speakers: list[str] | None = None,
 ) -> None:
     j = JOBS[job_id]
-    cmd = [
-        *engines.ACTIVE.command(),
-        "--scene-id",
-        scene_id,
-        "--lang",
-        lang,
-    ]
-    if limit:
-        cmd += ["--limit", str(limit)]
-    if force:
-        cmd.append("--force")
-    if only_speakers:
-        cmd += ["--only-speakers", ",".join(only_speakers), "--force-targets"]
-    # 自定义音色映射：写进 _cache（data/ 只读），生成完即删。
     cast_file = None
-    if cast_map:
-        cast_dir = config.ROOT / "_cache" / "cast"
-        cast_dir.mkdir(parents=True, exist_ok=True)
-        cast_file = cast_dir / f"{job_id}.json"
-        cast_file.write_text(
-            json.dumps(cast_map, ensure_ascii=False), encoding="utf-8"
-        )
-        cmd += ["--cast-file", str(cast_file)]
-    env = {
-        "PATH": str(Path(cmd[0]).parent),
-        **engines.ACTIVE.model.worker_env(),
-        "SYSTEMROOT": "C:/WINDOWS",
-        "HF_MODULES_CACHE": str(config.ROOT / "_cache" / "hf_modules"),
-        "HF_HOME": str(config.ROOT / "_cache" / "hf"),
-        "PYTHONIOENCODING": "utf-8",
-    }
-    if only_speakers:
-        j["onlySpeakers"] = list(only_speakers)
-    j["startedAt"] = time.time()
-    j["status"] = "running"
+    p = None
     try:
+        if j.get("cancelled"):
+            return
+        cmd = [
+            *engines.ACTIVE.command(),
+            "--scene-id",
+            scene_id,
+            "--lang",
+            lang,
+        ]
+        if limit:
+            cmd += ["--limit", str(limit)]
+        if force:
+            cmd.append("--force")
+        if only_speakers:
+            cmd += ["--only-speakers", ",".join(only_speakers), "--force-targets"]
+        # 自定义音色映射：写进 _cache（data/ 只读），生成完即删。
+        if cast_map:
+            cast_dir = config.ROOT / "_cache" / "cast"
+            cast_dir.mkdir(parents=True, exist_ok=True)
+            cast_file = cast_dir / f"{job_id}.json"
+            cast_file.write_text(
+                json.dumps(cast_map, ensure_ascii=False), encoding="utf-8"
+            )
+            cmd += ["--cast-file", str(cast_file)]
+        env = {
+            "PATH": str(Path(cmd[0]).parent),
+            **engines.ACTIVE.model.worker_env(),
+            **{key: os.environ[key] for key in _DUB_ENV_KEYS if key in os.environ},
+            "SYSTEMROOT": "C:/WINDOWS",
+            "HF_MODULES_CACHE": str(config.ROOT / "_cache" / "hf_modules"),
+            "HF_HOME": str(config.ROOT / "_cache" / "hf"),
+            "PYTHONIOENCODING": "utf-8",
+        }
+        if only_speakers:
+            j["onlySpeakers"] = list(only_speakers)
+        with _JOBS_LOCK:
+            if j.get("cancelled"):
+                return
+            j.update(startedAt=time.time(), status="running", phase="正在启动")
         p = subprocess.Popen(
             cmd,
             cwd=str(config.ROOT),
@@ -132,8 +152,12 @@ def _run_job(
             env=env,
             bufsize=1,
         )
-        j["pid"] = p.pid
-        j["_proc"] = p
+        # 取消可能发生在 Popen 尚未返回时。注册进程和读取取消标记须与取消接口互斥。
+        with _JOBS_LOCK:
+            j.update(pid=p.pid, _proc=p)
+            cancelled = j.get("cancelled")
+        if cancelled:
+            _stop_dub_process(p)
         for line in p.stdout or []:
             line = line.rstrip()
             if not line:
@@ -147,28 +171,33 @@ def _run_job(
                     j["done"], j["total"] = int(a), int(b)
                 except Exception:  # noqa: BLE001
                     pass
-            if line.startswith("[glm] ready"):
-                j["phase"] = "模型已载入"
-            if line.startswith("[cast]"):
-                j["phase"] = "已应用音色映射" if "自定义映射" in line else "准备就绪"
+            with _JOBS_LOCK:
+                if j.get("cancelled"):
+                    continue
+                if line.startswith("[glm] ready"):
+                    j["phase"] = "模型已载入"
+                if line.startswith("[cast]"):
+                    j["phase"] = "已应用音色映射" if "自定义映射" in line else "准备就绪"
         p.wait()
-        if j.get("cancelled"):
-            j["status"] = "cancelled"
-        else:
-            j["status"] = "done" if p.returncode == 0 else "failed"
         j["returncode"] = p.returncode
     except Exception as e:  # noqa: BLE001
-        j["status"] = "cancelled" if j.get("cancelled") else "failed"
         j["error"] = str(e)
+        if p is not None:
+            _stop_dub_process(p)
+            p.wait()
     finally:
-        j.pop("_proc", None)
         if cast_file:
             try:
                 cast_file.unlink(missing_ok=True)
-            except Exception:  # noqa: BLE001
+            except OSError:
                 pass
-        j["finishedAt"] = time.time()
-        j["phase"] = "已取消" if j["status"] == "cancelled" else "完成"
+        with _JOBS_LOCK:
+            j.pop("_proc", None)
+            status = "done" if j.get("returncode") == 0 else "failed"
+            if j.get("cancelled"):
+                status = "cancelled"
+            phase = {"done": "完成", "failed": "生成失败", "cancelled": "已取消"}[status]
+            j.update(status=status, phase=phase, finishedAt=time.time())
 
 
 def _pick_cast(body: dict) -> dict | None:
@@ -229,28 +258,38 @@ async def start_dub(
         do_force = (config.AUDIO / scene_id / "index.json").is_file() and not limit
     else:
         do_force = bool(force)
-    for jid, j in JOBS.items():
-        if j["sceneId"] == scene_id and j["status"] in ("queued", "running"):
-            return {"jobId": jid, "status": j["status"], "reused": True}
-    job_id = uuid.uuid4().hex[:12]
-    JOBS[job_id] = {
-        "id": job_id,
-        "sceneId": scene_id,
-        "lang": lang,
-        "status": "queued",
-        "phase": "排队中",
-        "done": 0,
-        "total": 0,
-        "limit": limit,
-        "force": do_force,
-        "castOverride": cast_map or {},
-        "log": [],
-    }
-    threading.Thread(
-        target=_run_job,
-        args=(job_id, scene_id, lang, limit, do_force, cast_map, only_speakers),
-        daemon=True,
-    ).start()
+    # 多个页面也只能占用一份模型显存。相同章节复用原来的进度。
+    with _JOBS_LOCK:
+        for jid, j in JOBS.items():
+            if j["status"] not in ("queued", "running"):
+                continue
+            if j["sceneId"] == scene_id:
+                return {"jobId": jid, "status": j["status"], "reused": True}
+            raise HTTPException(409, f"章节 {j['sceneId']} 正在配音，请等它结束或先取消任务")
+        job_id = uuid.uuid4().hex[:12]
+        JOBS[job_id] = {
+            "id": job_id,
+            "sceneId": scene_id,
+            "lang": lang,
+            "status": "queued",
+            "phase": "排队中",
+            "done": 0,
+            "total": 0,
+            "limit": limit,
+            "force": do_force,
+            "castOverride": cast_map or {},
+            "log": [],
+        }
+    try:
+        threading.Thread(
+            target=_run_job,
+            args=(job_id, scene_id, lang, limit, do_force, cast_map, only_speakers),
+            daemon=True,
+        ).start()
+    except Exception as exc:
+        with _JOBS_LOCK:
+            JOBS[job_id].update(status="failed", phase="生成失败", error=str(exc), finishedAt=time.time())
+        raise HTTPException(500, "配音任务启动失败") from exc
     return {"jobId": job_id, "status": "queued", "force": do_force,
             "onlySpeakers": only_speakers or [], "cast": cast_map or {}}
 
@@ -311,19 +350,16 @@ def job_status(job_id: str, tail: int = 12):
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job(job_id: str):
-    j = JOBS.get(job_id)
-    if not j:
-        raise HTTPException(404, "没有这个任务")
-    if j["status"] not in ("queued", "running"):
-        return {"jobId": job_id, "status": j["status"], "cancelRequested": False}
-    j["cancelled"] = True
-    j["phase"] = "正在取消"
-    p = j.get("_proc")
-    if p is not None and p.poll() is None:
-        try:
-            p.terminate()
-        except Exception:  # noqa: BLE001
-            pass
+    with _JOBS_LOCK:
+        j = JOBS.get(job_id)
+        if not j:
+            raise HTTPException(404, "没有这个任务")
+        if j["status"] not in ("queued", "running"):
+            return {"jobId": job_id, "status": j["status"], "cancelRequested": False}
+        j["cancelled"] = True
+        j["phase"] = "正在取消"
+        p = j.get("_proc")
+    _stop_dub_process(p)
     return {"jobId": job_id, "status": j["status"], "cancelRequested": True}
 
 

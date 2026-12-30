@@ -183,8 +183,6 @@ def main() -> None:
 
     items = cast["items"]
     expected = {it["key"] for it in items}
-    if args.limit > 0:
-        items = items[: args.limit]
 
     idx_path = out_dir / "index.json"
     old = {}
@@ -234,15 +232,11 @@ def main() -> None:
     hit_speakers: set[str] = set()
     if only_speakers or only_voices:
         targets = set()
-        for key, row in old.items():          # 以 index 为准：它描述的是「磁盘上现在是什么」
-            sp = (row.get("speaker") or "").strip()
-            if only_voices and (row.get("voice") or "") in only_voices:
-                targets.add(key)
-            if only_speakers and sp in only_speakers:
-                targets.add(key)
-                hit_speakers.add(sp)
-        for it in items:                       # index 里漏记的句子（从没生成过）
-            sp = (it.get("speaker") or "").strip()
+        for it in items:
+            # 音色筛选看磁盘上的旧录音，角色筛选与页面共用当前剧本的分组规则。
+            if only_voices and old.get(it["key"], {}).get("voice") in only_voices:
+                targets.add(it["key"])
+            sp = library.cast_group(it.get("speaker"))
             if only_speakers and sp in only_speakers:
                 targets.add(it["key"])
                 hit_speakers.add(sp)
@@ -251,28 +245,30 @@ def main() -> None:
             if missing:
                 print(f"[only] !! 这些说话人一句都没命中: {missing}", flush=True)
         if not targets:
-            print("[only] 没有命中任何句子，什么都不做", flush=True)
+            raise SystemExit("[only] 没有匹配的台词，请检查所选角色或音色")
 
     todo = []
     for it in items:
+        # 「本次最多」限制的是实际待生成的句数。续跑时跳过已完成的句子。
+        if args.limit > 0 and len(todo) >= args.limit:
+            break
+        if targets is not None and it["key"] not in targets:
+            continue
+        if args.force or (targets is not None and force_targets):
+            todo.append(it)
+            continue
         f = out_dir / f"{safe_name(it['key'])}.wav"
         done = f.is_file() and f.stat().st_size > 1000 and it["key"] in old and it["key"] not in stale_keys
-        if done and (targets is None or it["key"] in targets):
+        if done:
             try:
                 samples, rate = _sf.read(str(f), dtype="float32")
                 voice_quality.check(samples, rate)
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[repair] {it['key']} 需补录：{exc}", flush=True)
                 done = False
-                if not args.force and old[it["key"]].get("voice"):
+                if not it.get("overridden") and old[it["key"]].get("voice"):
                     it = {**it, "voice": old[it["key"]]["voice"]}
-        if targets is not None:
-            if it["key"] not in targets:      # 不在命中范围：一个字都不动
-                continue
-            if done and not force_targets:
-                continue
-            todo.append(it)
-        elif not done or args.force:
+        if not done:
             todo.append(it)
 
     if targets is not None:
@@ -314,12 +310,9 @@ def main() -> None:
         }
 
     def flush_index() -> None:
-        try:
-            pending = idx_path.with_suffix(".json.tmp")
-            pending.write_text(json.dumps(build_idx(), ensure_ascii=False, indent=1), encoding="utf-8")
-            pending.replace(idx_path)
-        except Exception as exc:  # noqa: BLE001 - 写索引失败不该中断生成
-            print(f"[warn] 写 index.json 失败：{exc}", flush=True)
+        pending = idx_path.with_suffix(".json.tmp")
+        pending.write_text(json.dumps(build_idx(), ensure_ascii=False), encoding="utf-8")
+        pending.replace(idx_path)
 
     if not todo:
         if adopted:
@@ -373,8 +366,8 @@ def main() -> None:
             rows = [r for r in rows if r["key"] != it["key"]]
         rows.append(row)
         seen.add(it["key"])
-        if n % 5 == 0:
-            flush_index()          # 防止中途取消/崩溃导致整章重来
+        # 先保存本句的音色和时长，再向界面报告进度。取消时能立即继续。
+        flush_index()
         print(
             f"  {n}/{len(todo)} {it['voice']:22s} {dur:5.2f}s "
             f"gen={time.time()-vt:5.2f}s  {it['text'][:24]}",
@@ -382,9 +375,8 @@ def main() -> None:
         )
 
     idx = build_idx()
-    pending_index = idx_path.with_suffix(".json.tmp")
-    pending_index.write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
-    pending_index.replace(idx_path)
+    if adopted and not audio_s:
+        flush_index()
     if failed:
         raise SystemExit(f"有 {len(failed)} 句合成失败，未覆盖原 WAV：{failed[:8]}")
     print(

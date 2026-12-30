@@ -217,10 +217,11 @@ def portrait_coverage(scene_id: str = "") -> dict:
 
 
 def voices_ready() -> bool:
+    from pipeline.fetch_reserved_voices import VOICE_IDS, valid_pair
+
     return (count_files(config.VOICES, "*.wav") >= 10
             and (config.VOICES / "name_map.json").is_file()
-            and all((config.VOICES / (vid + ext)).is_file()
-                    for vid in ("_npc", "end_admin_f", "end_admin_m") for ext in (".wav", ".txt")))
+            and all(valid_pair(config.VOICES, vid) for vid in VOICE_IDS))
 
 
 def indexes_bytes() -> int:

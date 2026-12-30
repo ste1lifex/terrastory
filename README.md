@@ -4,7 +4,7 @@
 
 泰拉故事是一款可以离线阅读、回放《明日方舟》剧情的同人桌面应用。挑一章保存到本机，就能随时接着读、看演出，或从记得的一句台词找回那段故事。有 NVIDIA 显卡时，还可以在本机生成配音。
 
-**[下载 Windows x64 轻量版 · v0.2.1](https://github.com/ste1lifex/terrastory/releases/download/v0.2.1/terrastory-portable-lite-v0.2.1.zip)** · [发行说明](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.1) · [快速开始](#快速开始) · [开发与打包](#开发与打包) · [授权与素材来源](#授权与素材来源)
+**[下载 Windows x64 轻量版 · v0.2.2](https://github.com/ste1lifex/terrastory/releases/download/v0.2.2/terrastory-portable-lite-v0.2.2.zip)** · [发行说明](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.2) · [快速开始](#快速开始) · [开发与打包](#开发与打包) · [授权与素材来源](#授权与素材来源)
 
 第一次用，下载上面的 ZIP 就够了。解压后双击 `TerraStory.exe`，在欢迎页点「浏览内置目录」就能挑故事，不需要先连上网站。下载章节和演出素材时才需要联网。
 
@@ -46,7 +46,9 @@
 
 ### 安装与升级
 
-从[发行页](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.1)选择 `terrastory-portable-lite-v0.2.1.zip`，解压到新的可写目录。包内已有 Python 和 Electron。带有 `.001`、`.002`、`.003` 后缀的文件只用于安装可选的 GLM-TTS 环境。
+从[发行页](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.2)选择 `terrastory-portable-lite-v0.2.2.zip`，解压到新的可写目录。包内已有 Python 和 Electron。阅读和演出只需这一个压缩包。
+
+从 v0.2.1 升级时，先退出旧程序并保留旧目录。把旧版的 `app/data` 和已安装的 `engines` 复制到新版对应位置，保留已下载的剧情、素材、录音和配音环境。要沿用模型，请把 `_extra/glm/weights` 复制到新版相同位置，再到「下载管理 → 本地 AI 配音」点「下载模型」补齐推理代码。不要复制旧版的 `code_glm/ckpt` 目录联接，它可能指向原来的权重。
 
 从 v0.1.5 升级时，先退出旧版并保留原目录。按需把旧版的 `app/data` 和 `_extra` 复制到新版对应位置，启动后核对章节和录音。请勿覆盖新版的 `app` 或 `runtime`。旧版内置的配音运行库不会随剧情库迁移，需要生成新配音时请在新版另装环境。
 
@@ -84,11 +86,13 @@
 
 ### 想给已下载的章节配音
 
-在「下载管理 → 本地 AI 配音」补齐缺少的组件，或单独点「安装环境」「下载模型」「下载音色」。准备完成后进入「生成」页选章。当前使用 GLM-TTS，本地生成需要 NVIDIA 显卡。
+在「下载管理 → 本地 AI 配音」补齐缺少的组件，或单独点「安装环境」「下载模型」「下载音色」。准备完成后进入「生成」页选章。当前使用 GLM-TTS，本地生成需要 NVIDIA 显卡。v0.2.2 继续使用 v0.2.1 的配音环境，已安装的环境和已下载的完整环境 ZIP 均可复用。
+
+试配时，「本次最多」只计算还需要生成的句子。例如填 2，第一次生成两句，再点一次接着生成后两句。需要更换旁白时，选好新音色后对旁白单独重配。录音会逐句保存，取消后可继续补齐。
 
 - 运行环境下载约 2.70 GiB，解压后约 4.46 GiB。安装这一步建议预留 8 GiB。模型另需约 8.3 GiB，参考音色约 205 MiB。
 - 已有完整环境 ZIP 时，可在「本地 AI 配音」点「导入环境 ZIP」，选择原文件即可，无需解压。
-- 在线安装运行环境中断后可继续下载。也可从 [GitHub Release](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.1) 手动下载三个 `terrastory-glm-win-x64-v0.2.1.zip.00*` 分片，原样放入与 `TerraStory.exe` 同级的 `engines/downloads/` 文件夹，再点「安装环境」。程序自动合并并校验每个分片的 SHA-256。模型和音色需要另外准备。
+- 在线安装运行环境中断后可继续下载。也可从 [v0.2.1 配音环境发行页](https://github.com/ste1lifex/terrastory/releases/tag/v0.2.1) 手动下载三个 `terrastory-glm-win-x64-v0.2.1.zip.00*` 分片，原样放入与 `TerraStory.exe` 同级的 `engines/downloads/` 文件夹，再点「安装环境」。程序自动合并并校验每个分片的 SHA-256。模型和音色需要另外准备。
 - 在同一页可卸载由程序安装的运行环境。模型、参考音色、剧情和生成的录音都会保留。
 
 ### 从源码运行

@@ -16,6 +16,7 @@ import collections
 import json
 import re
 import sys
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,39 +96,58 @@ def has_voice(cid: str) -> bool:
 
 
 
-CN_TABLE_PATH = "cn/gamedata/excel/character_table.json"
-CN_TABLE_URLS = (
-    "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/"
-    + CN_TABLE_PATH,
-    "https://ghfast.top/https://raw.githubusercontent.com/ArknightsAssets/"
-    "ArknightsGamedata/master/" + CN_TABLE_PATH,
-    "https://gh-proxy.com/https://raw.githubusercontent.com/ArknightsAssets/"
-    "ArknightsGamedata/master/" + CN_TABLE_PATH,
-)
 CN_TABLE_CACHE = "character_table_cn.json"
+TABLE_LIMIT = 40 * 1024 * 1024
 
 
-def _download_table() -> bytes:
-    """22 MB 的 character_table：官方 raw 优先，失败换两个 GitHub 镜像。
+def table_sources(filename: str) -> tuple[str, ...]:
+    # 和剧情目录共用两份独立维护的国服数据，保留旧镜像作最后兜底。
+    raw = f"{config.GAMEDATA_RAW}/cn/gamedata/excel/{filename}"
+    return (
+        raw,
+        f"https://cdn.jsdelivr.net/gh/Kengxxiao/ArknightsGameData@master/zh_CN/gamedata/excel/{filename}",
+        "https://ghfast.top/" + raw,
+        "https://gh-proxy.com/" + raw,
+    )
 
-    旧实现只有一个源 + 120s 超时；国内网络下拉 22 MB 很容易超时，而且失败了
-    只打一行「忽略」—— 名字映射会静默缺掉所有「投票投不出来」的角色
-    （煌、诗怀雅这类只靠官方表补名的），表现为配音页里她们掉进 NPC 池、
-    音色名显示成剧本里的临时称呼（诗怀雅 → 富家女）。
-    """
-    import urllib.request
-    last: Exception | None = None
-    for url in CN_TABLE_URLS:
+
+def load_excel_table(path: Path, urls: tuple[str, ...], parse, *legacy: Path) -> dict:
+    """语音表、角色表都先读本地，损坏时逐源重试。只有通过结构校验才替换缓存。"""
+    for local in (path, *legacy):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "terrastory"})
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                body = resp.read()
-            if body and body.lstrip()[:1] == b"{":
-                return body
-            last = RuntimeError(f"unexpected body ({len(body)} B)")
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-    raise RuntimeError(last)
+            if 0 < local.stat().st_size <= TABLE_LIMIT:
+                return parse(json.loads(local.read_bytes()))
+        except (OSError, ValueError, RecursionError):
+            continue
+
+    for url in urls:
+        print(f"[table] {url}", flush=True)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "TerraStory",
+                                                       "Accept-Encoding": "identity"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read(TABLE_LIMIT + 1)
+            if len(body) > TABLE_LIMIT:
+                raise ValueError("数据表过大")
+            table = parse(json.loads(body))
+        except Exception as exc:  # 网络中断、限流页、过期的镜像内容
+            print(f"[table] 读取失败 {str(exc)[:160]}", flush=True)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(body)
+        tmp.replace(path)
+        return table
+    raise RuntimeError(f"{path.name} 所有下载源均不可用，请检查网络后重试")
+
+
+def _character_table(raw) -> dict:
+    if not isinstance(raw, dict) or not all(
+            isinstance(c, dict) and isinstance(c.get("name"), str) for c in raw.values()):
+        raise ValueError("角色表格式错误")
+    if not any(k.startswith("char_") and c["name"].strip() for k, c in raw.items()):
+        raise ValueError("角色表中没有干员")
+    return raw
 
 
 def table_names() -> dict[str, str]:
@@ -137,39 +157,23 @@ def table_names() -> dict[str, str]:
     新活动的新干员（如「莫菲丝」）在旧剧情里没出现过、投票投不出来，
     但角色表一更新就能立刻认出来，配音才不会掉进 NPC 兜底。
     """
-    path = config.LIBRARY / CN_TABLE_CACHE
-    raw = None
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            raw = None
-    if raw is None:
-        try:
-            body = _download_table()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_bytes(body)
-            tmp.replace(path)
-            raw = json.loads(body)
-        except Exception as exc:  # noqa: BLE001 - 没网就不加权威名，不影响投票
-            print("", flush=True)
-            print("[table] !! 官方角色表下载失败（三个源都不通）：" + str(exc)[:160],
-                  flush=True)
-            print("[table]    本次 name_map 会缺少只靠角色表补名的角色（如煌）；",
-                  flush=True)
-            print("[table]    旧 name_map 若还在会保留旧的。恢复网络后重跑本脚本即可。",
-                  flush=True)
-            return {}
+    try:
+        raw = load_excel_table(config.LIBRARY / CN_TABLE_CACHE,
+                               table_sources("character_table.json"), _character_table,
+                               config.LIBRARY / "character_table.json")
+    except (RuntimeError, OSError) as exc:
+        print(f"[table] 角色表不可用，暂用剧情统计和已有映射。{exc}", flush=True)
+        return {}
     out = {}
-    for cid, c in (raw or {}).items():
-        nm = (c.get("name") or "").strip()
+    for cid, c in raw.items():
+        nm = c["name"].strip()
         if not nm or not cid.startswith("char_"):
             continue
         if GENERIC.match(nm) or OBJECT.match(nm):
             continue
         out.setdefault(nm, cid)
     return out
+
 
 def main() -> None:
     votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -233,7 +237,19 @@ def main() -> None:
     # 权威名兜底：投票投不出来的（新干员、首次登场角色）用角色表补上
     known_voices = {p.stem for p in config.VOICES.glob("char_*.wav")}
     seeded = 0
-    for nm, cid in table_names().items():
+    names = table_names()
+    dst = config.VOICES / "name_map.json"
+    if not names and dst.is_file():
+        # 离线重建时，保留先前由官方角色表补齐的名字。
+        try:
+            old = json.loads(dst.read_bytes())
+            if isinstance(old, dict):
+                names = {nm: row["charId"] for nm, row in old.items()
+                         if isinstance(row, dict) and row.get("source") == "table"
+                         and isinstance(row.get("charId"), str)}
+        except (OSError, ValueError, RecursionError):
+            pass
+    for nm, cid in names.items():
         if nm in out or cid not in known_voices:
             continue
         out[nm] = {"charId": cid, "n": 0, "total": 0, "npc": 0, "source": "table"}
@@ -241,8 +257,9 @@ def main() -> None:
     if seeded:
         print(f"按官方角色表补名 {seeded} 条（投票没覆盖到的）")
 
-    dst = config.VOICES / "name_map.json"
-    dst.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = dst.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(dst)
     print(f"\n名字映射 {len(out)} 条 -> {dst}")
     print(f"无可用音色而丢弃 {dropped} 条")
     for k in list(out)[:15]:
